@@ -1,6 +1,8 @@
 // Handles stored in buffers, read back, copied, chosen between, converted,
 // and passed to functions.
 
+import std;
+
 [[layout(.Std430)]]
 struct Material {
 	albedo: [sampled; 2]f32,
@@ -96,4 +98,16 @@ struct Stamp {
 fn stamp(cs: Stamp) {
 	let filter = cs.slots[1] as sampler;
 	cs.slots[0] = filter as u64;
+}
+
+struct Mixed {
+	[[storage(0)]] parts: [array; _]Parts,
+	[[sampler(0)]] linear: sampler,
+	[[location(0), interpolate(.Flat)]] index: u32,
+}
+
+[[stage(.Fragment)]]
+fn mixed(fs: Mixed) -> Pixel {
+	let sampled = [sampled; 2]f32 { fs.parts[fs.index].plain, fs.linear };
+	return { sampled.sample(f32x2 { 0.5, 0.5 }) + read(sampled, i32x2 { 1, 2 }) };
 }

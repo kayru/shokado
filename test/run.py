@@ -1019,7 +1019,7 @@ def stored_handles():
 			skd_llc('--target=spirv', '--env=' + env, '--entry=shade', sbc, '-o', out)
 			spirv_val(out, env)
 		for mode in ((), ('--vk-combined-image-samplers',)):
-			for entry in ('shade', 'fetch', 'join'):
+			for entry in ('shade', 'fetch', 'join', 'mixed'):
 				if mode and entry == 'join':
 					continue
 				out = work('bindless.%s.%s.spv' % (raw, entry))

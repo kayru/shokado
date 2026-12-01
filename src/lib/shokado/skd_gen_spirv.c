@@ -1599,7 +1599,9 @@ static SKDUint32 skd_spirv_handle(SKDSPIRV* spirv, SKDIRValue value, const SKDTy
 			skd_spirv_op1(spirv, SKD_SPV_OP_CONVERT_U_TO_SAMPLED, sampled, handle);
 		return sample ? sampled_image : skd_spirv_op1(spirv, SKD_SPV_OP_IMAGE, image, sampled_image);
 	}
-	const SKDBool combined = wide && !heap && spirv->base.options->vk_combined_image_samplers;
+	const SKDBool bound = record->sampler != 0;
+	const SKDBool combined =
+		wide && !bound && !heap && spirv->base.options->vk_combined_image_samplers;
 	const SKDUint32 element = combined
 		? skd_spirv_intern_type(spirv, SKD_SPV_OP_TYPE_SAMPLED_IMAGE, &image, 1)
 		: image;
@@ -1623,8 +1625,12 @@ static SKDUint32 skd_spirv_handle(SKDSPIRV* spirv, SKDIRValue value, const SKDTy
 		return skd_spirv_op1(spirv, SKD_SPV_OP_IMAGE, image, loaded);
 	}
 	const SKDUint32 sampled = skd_spirv_intern_type(spirv, SKD_SPV_OP_TYPE_SAMPLED_IMAGE, &image, 1);
-	const SKDUint32 slot = skd_spirv_composite_extract(spirv, word, record->id, 2);
 	const SKDUint32 type = skd_spirv_intern_type(spirv, SKD_SPV_OP_TYPE_SAMPLER, SKD_NULLPTR, 0);
+	if (bound) {
+		const SKDUint32 state = skd_spirv_op1(spirv, SKD_SPV_OP_LOAD, type, record->sampler);
+		return skd_spirv_op2(spirv, SKD_SPV_OP_SAMPLED_IMAGE, sampled, loaded, state);
+	}
+	const SKDUint32 slot = skd_spirv_composite_extract(spirv, word, record->id, 2);
 	const SKDUint32 chain = heap
 		? skd_spirv_heap(spirv, type, slot, true)
 		: skd_spirv_descriptor_array(spirv, type, 2, slot);
