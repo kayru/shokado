@@ -55,7 +55,6 @@ SKD(DOT,                           "dot",                                   "dot
 SKD(ANY,                           "any",                                   "any",                                   READNONE,   WILLRETURN, ARG,    0, 0, 0)
 SKD(ALL,                           "all",                                   "all",                                   READNONE,   WILLRETURN, ARG,    0, 0, 0)
 SKD(LDEXP,                         "ldexp",                                 "fast_ldexp",                            READNONE,   WILLRETURN, ARG,    0, 0, 0)
-SKD(ILOGB,                         "ilogb",                                 "ilogb",                                 READNONE,   WILLRETURN, LIB,    0, 0, 0)
 SKD(FMIN3,                         "fmin3",                                 "fast_fmin3",                            READNONE,   WILLRETURN, ARG,    0, 0, 0)
 SKD(FMAX3,                         "fmax3",                                 "fast_fmax3",                            READNONE,   WILLRETURN, ARG,    0, 0, 0)
 SKD(FMEDIAN3,                      "fmedian3",                              "fast_fmedian3",                         READNONE,   WILLRETURN, ARG,    0, 0, 0)

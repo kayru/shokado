@@ -144,7 +144,6 @@ static const SKDUint8 SKD_AIR_SPACES[] = {
 enum SKDAIROverload {
 	SKD_AIR_ARG,
 	SKD_AIR_RES,
-	SKD_AIR_LIB,
 	SKD_AIR_SIGNED,
 	SKD_AIR_SINT,
 	SKD_AIR_UINT,
@@ -192,8 +191,8 @@ static const SKDUint8 SKD_AIR_THREAD_SCOPES[] = {
 #define SKD_AIR_SIGN(b, s, u, f) \
 	{ SKD_STRING_INIT(b), SKD_STRING_INIT(s), SKD_STRING_INIT(u), SKD_STRING_INIT(f) }
 static const SKDString SKD_AIR_SIGNS[][4] = {
-	SKD_AIR_SIGN("", "", "", ""), SKD_AIR_SIGN("", "", "", ""), SKD_AIR_SIGN("", "", "", ""),
-	SKD_AIR_SIGN(".u", ".s", ".u", ""), SKD_AIR_SIGN(".s", ".s", ".s", ".s"),
+	SKD_AIR_SIGN("", "", "", ""), SKD_AIR_SIGN("", "", "", ""), SKD_AIR_SIGN(".u", ".s", ".u", ""),
+	SKD_AIR_SIGN(".s", ".s", ".s", ".s"),
 	SKD_AIR_SIGN(".u", ".u", ".u", ".u"), SKD_AIR_SIGN("", "", "", "")
 };
 #undef SKD_AIR_SIGN
@@ -206,8 +205,6 @@ static const SKDString SKD_AIR_TEXTURE_TYPES[] = {
 	SKD_STRING_INIT("cube"), SKD_STRING_INIT("cube_array"), SKD_STRING_INIT("2d_ms"),
 	SKD_STRING_INIT("2d_ms_array")
 };
-
-static const SKDUint32 SKD_AIR_PRECISE_MATH = 3;
 
 static const struct {
 	SKDString name;
@@ -1075,7 +1072,6 @@ static SKDUint64 skd_air_intrinsic(SKDLLVMBCGen* gen, SKDAIROp op, const SKDIRIn
 	const SKDLength first = skd_ir_is_typed(skd_ir_opcode(inst));
 	const SKDLength n_operands = skd_slice_length(skd_ir_operands(inst));
 	const SKDBool by_result = SKD_AIR_OPS[op].overload == SKD_AIR_RES;
-	const SKDBool library = SKD_AIR_OPS[op].overload == SKD_AIR_LIB;
 	const SKDType* const type = by_result ? result : skd_llvmbc_operand_type(gen, inst, first);
 	const SKDScalarType scalar = skd_type_scalar_of(type);
 	const SKDUint32 fast = SKD_IR_FAST_NONANS | SKD_IR_FAST_NOINFS;
@@ -1108,22 +1104,12 @@ static SKDUint64 skd_air_intrinsic(SKDLLVMBCGen* gen, SKDAIROp op, const SKDIRIn
 	}
 	if (SKD_AIR_OPS[op].zero_undef) {
 		skd_array_push(args, skd_llvmbc_constant_int(gen, 1, 0));
-	} else if (library) {
-		skd_array_push(args, skd_llvmbc_constant_int(gen, 32, loose ? 0 : SKD_AIR_PRECISE_MATH));
 	} else if (local) {
 		skd_array_push(args, local);
 	}
 	const SKDUint32 returned = word && !by_result ? word : lowered;
-	const SKDString base = SKD_AIR_OPS[op].name;
-	const SKDString real = scalar.bits == 16 ? SKD_STRING("half") : SKD_STRING("float");
-	SKDString name;
-	if (!library) {
-		name = skd_llvmbc_format(gen, "air.{}.{}", quick ? SKD_AIR_OPS[op].fast : base, overload);
-	} else if (width != 1) {
-		name = skd_llvmbc_format(gen, "___metal_{}_v{}{}", base, width, real);
-	} else {
-		name = skd_llvmbc_format(gen, "___metal_{}_{}", base, real);
-	}
+	const SKDString base = quick ? SKD_AIR_OPS[op].fast : SKD_AIR_OPS[op].name;
+	const SKDString name = skd_llvmbc_format(gen, "air.{}.{}", base, overload);
 	const SKDLLVMBCValues values = { skd_array_begin(args), skd_array_length(args) };
 	const SKDUint64 call = skd_llvmbc_intrinsic(gen, name, returned, values, attributes);
 	if (local) {
