@@ -19,6 +19,9 @@ EXE = '.exe' if os.name == 'nt' else ''
 NULL = os.devnull
 
 OUT = BIN = STD = WORK = None
+MISSING = set()
+# Homebrew installs LLVM keg-only, outside PATH.
+LLVM_DIRS = ('/opt/homebrew/opt/llvm/bin', '/usr/local/opt/llvm/bin')
 FUZZ_SECONDS = 60
 TESTS = {'test': [], 'gpu': [], 'gpu-vk': [], 'gpu-gl': [], 'gpu-dx': [], 'fuzz': []}
 
@@ -111,7 +114,10 @@ def bento_test(*args, fails=False):
 
 
 def found(name):
-	return shutil.which(name) is not None
+	if shutil.which(name):
+		return True
+	MISSING.add(name)
+	return False
 
 
 def spirv_val(path, env=None, *flags):
@@ -137,6 +143,8 @@ def dxv_path():
 def dxv(path):
 	if dxv_path():
 		run([dxv_path(), path])
+	else:
+		MISSING.add('dxv')
 
 
 def llvm():
@@ -1947,6 +1955,9 @@ def main():
 	parser.add_argument('--fuzz-seconds', type=int, default=FUZZ_SECONDS)
 	args = parser.parse_args()
 	os.chdir(HERE)
+	if not shutil.which('llvm-dis'):
+		extra = [d for d in LLVM_DIRS if os.path.isfile(os.path.join(d, 'llvm-dis'))]
+		os.environ['PATH'] = os.pathsep.join([os.environ.get('PATH', ''), *extra])
 	OUT = Path(args.out).resolve() if args.out else ROOT / '.build' / (
 		'release' if args.release else 'debug')
 	BIN = OUT / 'bin'
@@ -1972,6 +1983,8 @@ def main():
 			if not args.keep_going:
 				break
 	print('%d passed, %d failed' % (passed, failed))
+	if MISSING:
+		print('checks skipped without %s' % ', '.join(sorted(MISSING)))
 	sys.exit(1 if failed else 0)
 
 
