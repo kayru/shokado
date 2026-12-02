@@ -7,7 +7,8 @@
 
 // Check whether 'inst' can run when its arm is not taken. It cannot have effects or convergence, or
 // do anything SPIR-V leaves undefined, such as dividing an integer by zero or -1, converting a
-// float that does not fit an integer, or indexing outside an array.
+// float that does not fit an integer, or indexing outside an array. Making a handle from bits
+// reads the handle table at that index, so it counts as indexing.
 static SKDBool skd_opt_ifconv_speculates(const SKDIRPass* pass, const SKDIRInst* inst) {
 	const SKDIRFunction* const fn = pass->function;
 	const SKDIROpcode opcode = skd_ir_opcode(inst);
@@ -33,6 +34,7 @@ static SKDBool skd_opt_ifconv_speculates(const SKDIRPass* pass, const SKDIRInst*
 		return true;
 	}
 	case SKD_IR_ACCESS: return skd_ir_is_constant(fn, inst, 1);
+	case SKD_IR_BITCAST: return !skd_type_is_handle(skd_ir_value_type(fn, skd_ir_result(inst)));
 	case SKD_IR_EXTRACT: case SKD_IR_INSERT:
 		return skd_ir_is_constant(fn, inst, skd_slice_length(operands) - 1)
 		    || skd_ir_operand_type(pass->module, fn, inst, 0)->kind == SKD_TYPE_KIND_VECTOR;

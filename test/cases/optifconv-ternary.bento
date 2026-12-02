@@ -42,3 +42,21 @@ fn main(cs: Job) with (t: std::Dispatch) {
 	let d = i > 1 ? cs.out[2] + 1 : 2;
 	cs.out[1] = (a as i32) + b + c + d;
 }
+
+struct Guarded {
+	[[storage(0)]] ids: [array; _]u32,
+	[[storage(1)]] out: [array; _]f32,
+	[[sampler(0)]] linear: sampler,
+}
+
+fn sample(linear: sampler, id: u32) -> f32 {
+	let texture = [sampled; 2]f32 { std::nuri(u32x2 { id, 0 } as [texture; 2]f32), linear };
+	return texture.sample(f32x2 { 0.5, 0.5 }, std::Level { 0.0 }).w;
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn guarded(cs: Guarded) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let id = cs.ids[i];
+	cs.out[i] = id < 8 ? sample(cs.linear, id) : 1.0;
+}

@@ -516,6 +516,7 @@ def narrow_loads():
 def ifconv_ternary():
 	expect(glsl('optifconv-ternary', 'paint', '--opt')).lacks(r'^\s*if \(')
 	expect(glsl('optifconv-ternary', 'main', '--opt')).count(r'^\s*if \(', 3)
+	expect(opt_ir('optifconv-ternary')).lacks(r'= select %r[0-9]+, %r[0-9]+, \$1\.0$')
 
 
 @test
