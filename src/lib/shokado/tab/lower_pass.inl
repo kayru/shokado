@@ -89,6 +89,7 @@ SKD(SIMDWIDE,     SIMD)    // Sums, products, minimums, and maximums of 64-bit i
 SKD(SIMDEQUAL,    SIMD)    // All-equal votes as an all vote of a comparison with the value of the first active lane
 SKD(SIMDMASKS,    SIMD)    // Lane masks as the bits below the lane, the lane after it, or the size
 SKD(SPILL,        SPILL)   // Arrays and matrices indexed at run time through a local
+SKD(SPLIT,        SPLIT)   // Memory holding structs or arrays of arrays as one array per leaf
 SKD(COLUMNS,      COLUMNS) // Matrix arithmetic and conversions as one vector operation per column
 SKD(PRODUCTS,     COLUMNS) // Matrix products, transposes, and scalings as vector operations
 SKD(HEAPS,        HEAPS)   // Heap structs as arithmetic on their starting slot and slots converted to handles

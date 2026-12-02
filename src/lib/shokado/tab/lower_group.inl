@@ -16,5 +16,6 @@ SKD(SIMD,    "simd",    skd_lower_simd)
 SKD(ARITH,   "arith",   skd_lower_arith)
 SKD(COLUMNS, "columns", skd_lower_columns)
 SKD(SPILL,   "spill",   skd_lower_spill)
+SKD(SPLIT,   "split",   skd_lower_split)
 
 #undef SKD

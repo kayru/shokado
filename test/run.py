@@ -1526,6 +1526,26 @@ COLUMNS = values('''
 	757420.875 784463.5 811982.125 839976.75 868447.375 897394 926816.625
 ''')
 DXIL_BOOLS = repeat('96 69 8 49 2 3 162 131', 8)
+
+
+def memory_value(i):
+	lane = i % 64
+	reading = i // 64
+	k = (i - lane + (lane + 1) % 64) % 4
+	if reading == 0:
+		return [8, 8, 120][i % 3]
+	elif reading == 1:
+		return (k + 1) * (k + 3) if k % 2 == 0 else k + 3
+	elif reading == 2:
+		return i - lane + (lane + 1) % 64
+	elif reading == 3:
+		return (i % 2) * 3 + i % 3 + 1
+	elif reading == 4:
+		return lane % 8 * 8 + lane // 8
+	return [103, 107][i % 2]
+
+
+DXIL_MEMORY = [memory_value(i) for i in range(384)]
 BOOLS = repeat('40 14 40 30 98 71 114 71', 8)
 BITFIELDS = values('188 84 61455 22136 242 92 120 0 1 376 85')
 BYTES = values('''
@@ -1848,6 +1868,7 @@ def bools():
 	compute('build-bools', 'vk', expect=BOOLS)
 	compute('dxil-bools', 'vk', 'dx', expect=DXIL_BOOLS)
 	compute('dxil-bools', 'dx', expect=DXIL_BOOLS)
+	compute('dxil-memory', 'vk', 'dx', expect=DXIL_MEMORY)
 	compute('build-logic', 'vk', 'dx', expect=LOGIC)
 	compute('build-logic', 'dx', expect=LOGIC)
 

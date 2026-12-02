@@ -879,8 +879,8 @@ SKD_API SKDBool skd_ir_fold_compare(SKDUint32 opcode, const SKDIROperand* pair,
                                     SKDIROperand* folded);
 SKD_API SKDBool skd_ir_name_type(SKDIRModule* module, SKDContext* ctx, const SKDType* type,
                                  SKDUint32* index);
-SKD_API SKDBool skd_ir_add_constants(SKDIRModule* module, SKDContext* ctx,
-                                     const SKDIRGlobal* constants, SKDLength count);
+SKD_API SKDBool skd_ir_add_globals(SKDIRModule* module, SKDContext* ctx, const SKDIRGlobal* globals,
+                                   SKDLength count);
 
 SKD_API void skd_ir_builder_init(SKDIRBuilder* builder, SKDIRModule* module, SKDContext* ctx);
 SKD_API SKDStatus skd_ir_builder_finish(SKDIRBuilder* builder);
