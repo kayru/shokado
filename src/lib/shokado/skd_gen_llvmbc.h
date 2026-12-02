@@ -101,6 +101,10 @@ typedef SKDUint32 (*SKDLLVMBCLowerResource)(void* udata, const SKDType* type);
 typedef SKDUint64 (*SKDLLVMBCLowerBuffer)(void* udata, const SKDLLVMBCAddress* address,
                                           SKDUint64 offset, SKDScalarType scalar, SKDUint32 lanes,
                                           SKDUint64 stored);
+typedef SKDBool (*SKDLLVMBCLowerHandle)(void* udata, const SKDLLVMBCAddress* address,
+                                        SKDUint64 offset, const SKDType* type, SKDUint64 stored,
+                                        SKDUint64* value);
+typedef SKDUint64 (*SKDLLVMBCEntryValue)(void* udata, SKDUint32 key);
 typedef void (*SKDLLVMBCRun)(void* udata, SKDLLVMBCGen* gen, const SKDIRFunction* entry);
 
 struct SKDLLVMBCTarget {
@@ -117,6 +121,8 @@ struct SKDLLVMBCTarget {
 	SKDLLVMBCTranslate     translate;      // translates an instruction, or 0 for the shared form
 	SKDLLVMBCLowerResource lower_resource; // lowers an image or sampler type, or 0 for the shared
 	SKDLLVMBCLowerBuffer   lower_buffer;
+	SKDLLVMBCLowerHandle   lower_handle;   // reads or writes a stored handle, or declines
+	SKDLLVMBCEntryValue    entry_value;    // makes a value of skd_llvmbc_entry_value in the entry
 };
 
 #define skd_llvmbc_string(gen, text) skd_llvmbc_string_((gen), SKD_STRING(text))
@@ -148,6 +154,7 @@ SKDUint64 skd_llvmbc_index_add(SKDLLVMBCGen* gen, SKDUint64 dynamic, SKDUint64 c
 SKDUint64 skd_llvmbc_buffer_pointer(SKDLLVMBCGen* gen, const SKDLLVMBCAddress* address,
                                     SKDUint64 offset, SKDUint32 type);
 SKDUint64 skd_llvmbc_argument(SKDLLVMBCGen* gen, SKDUint32 type);
+SKDUint64 skd_llvmbc_entry_value(SKDLLVMBCGen* gen, SKDUint32 key, SKDUint32 type);
 SKDUint64 skd_llvmbc_value(SKDLLVMBCGen* gen, const SKDIRInst* inst, SKDLength index);
 SKDUint64 skd_llvmbc_splat(SKDLLVMBCGen* gen, SKDUint64 ref, SKDUint32 type, SKDUint32 lanes);
 const SKDType* skd_llvmbc_spread(SKDLLVMBCGen* gen, const SKDIRInst* inst, SKDUint64* a,

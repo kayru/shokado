@@ -261,9 +261,12 @@ struct SKDLLVMBCBody {
 
 // Kernel argument a function reads, passed in by every call to it on targets without globals for
 // them.
+// The key is a context parameter, SKD_IR_CONTEXT_COUNT + a global, or after the globals a key of
+// skd_llvmbc_entry_value.
 struct SKDLLVMBCHidden {
-	SKDUint64      key; // context parameter, or SKD_IR_CONTEXT_COUNT + global
+	SKDUint64      key;
 	const SKDType* type;
+	SKDUint32      lowered;
 	SKDUint64      value;
 };
 
@@ -1516,7 +1519,13 @@ static SKDUint64 skd_llvmbc_buffer(SKDLLVMBCGen* gen, const SKDLLVMBCAddress* ad
 	const SKDLLVMBCLowerBuffer lower = gen->target->lower_buffer;
 	const SKDBool structured = type->kind == SKD_TYPE_KIND_STRUCT;
 	const SKDBool matrix = type->kind == SKD_TYPE_KIND_MATRIX;
-	if (skd_type_is_handle(type) && !lower) {
+	const SKDLLVMBCLowerHandle lower_handle = gen->target->lower_handle;
+	SKDUint64 handled = 0;
+	if (skd_type_is_handle(type) && lower_handle
+	 && lower_handle(gen->udata, address, offset, type, stored, &handled))
+	{
+		return handled;
+	} else if (skd_type_is_handle(type) && !lower) {
 		const SKDUint32 lowered = skd_llvmbc_lower(gen, type);
 		if (!skd_type_is_sampled(type)) {
 			return skd_llvmbc_load_or_store(gen, address, offset, lowered, stored);
@@ -1746,6 +1755,20 @@ static SKDBool skd_llvmbc_hidden_equal(const void* udata, SKDUint32 index, const
 
 // Context parameters and bound globals come from the target in the entry. Targets that thread them
 // get them as hidden parameters everywhere else.
+static SKDUint64 skd_llvmbc_hidden_param(SKDLLVMBCGen* gen, SKDUint64 key, const SKDType* type,
+                                         SKDUint32 lowered)
+{
+	const SKDUint64 name = skd_hash_u64(skd_hash_u64(SKD_HASH_SEED, gen->body.hidden.first), key);
+	SKDUint32 found = 0;
+	if (skd_table_find(&gen->hidden_ids, name, skd_llvmbc_hidden_equal, gen, &key, &found)) {
+		return gen->hidden[found].value;
+	}
+	const SKDLLVMBCHidden hidden = { key, type, lowered, skd_llvmbc_argument(gen, lowered) };
+	skd_table_insert(gen->base.ctx, &gen->hidden_ids, name, skd_vec_length(gen->hidden));
+	skd_vec_push(gen->base.ctx, gen->hidden, hidden);
+	return hidden.value;
+}
+
 static SKDUint64 skd_llvmbc_outer(SKDLLVMBCGen* gen, SKDUint64 key, const SKDType* type,
                                   SKDIRValue value)
 {
@@ -1761,16 +1784,19 @@ static SKDUint64 skd_llvmbc_outer(SKDLLVMBCGen* gen, SKDUint64 key, const SKDTyp
 		const SKDIRBinding context = { (SKDUint32)key, SKD_IR_BIND_CONTEXT, 0, 0 };
 		return gen->target->lower_argument(gen->udata, context, type, value);
 	}
-	const SKDUint64 name = skd_hash_u64(skd_hash_u64(SKD_HASH_SEED, gen->body.hidden.first), key);
-	SKDUint32 found = 0;
-	if (skd_table_find(&gen->hidden_ids, name, skd_llvmbc_hidden_equal, gen, &key, &found)) {
-		return gen->hidden[found].value;
+	return skd_llvmbc_hidden_param(gen, key, type, skd_llvmbc_lower(gen, type));
+}
+
+static SKDUint64 skd_llvmbc_entry_key(const SKDLLVMBCGen* gen) {
+	return SKD_IR_CONTEXT_COUNT + skd_slice_length(gen->base.module->globals);
+}
+
+// Values the target makes in the entry reach other functions as hidden parameters.
+SKDUint64 skd_llvmbc_entry_value(SKDLLVMBCGen* gen, SKDUint32 key, SKDUint32 type) {
+	if (gen->base.function == gen->base.entry) {
+		return gen->target->entry_value(gen->udata, key);
 	}
-	const SKDUint64 argument = skd_llvmbc_argument(gen, skd_llvmbc_lower(gen, type));
-	const SKDLLVMBCHidden hidden = { key, type, argument };
-	skd_table_insert(gen->base.ctx, &gen->hidden_ids, name, skd_vec_length(gen->hidden));
-	skd_vec_push(gen->base.ctx, gen->hidden, hidden);
-	return hidden.value;
+	return skd_llvmbc_hidden_param(gen, skd_llvmbc_entry_key(gen) + key, SKD_NULLPTR, type);
 }
 
 static SKDUint64 skd_llvmbc_global(SKDLLVMBCGen* gen, SKDUint32 global, const SKDType* type,
@@ -1836,7 +1862,10 @@ static SKDUint64 skd_llvmbc_translate_call(SKDLLVMBCGen* gen, const SKDIRInst* i
 	}
 	for (SKDLength i = 0; i < hidden.count; i++) {
 		const SKDLLVMBCHidden outer = gen->hidden[hidden.first + i];
-		skd_llvmbc_add(gen, skd_llvmbc_outer(gen, outer.key, outer.type, SKD_IR_VALUE_NONE));
+		const SKDUint64 first = skd_llvmbc_entry_key(gen);
+		skd_llvmbc_add(gen, outer.key >= first
+			? skd_llvmbc_entry_value(gen, (SKDUint32)(outer.key - first), outer.lowered)
+			: skd_llvmbc_outer(gen, outer.key, outer.type, SKD_IR_VALUE_NONE));
 	}
 	const SKDLLVMBCValues args = { gen->scratch + mark, skd_vec_length(gen->scratch) - mark };
 	const SKDUint64 call = skd_llvmbc_call(gen, callee, args);

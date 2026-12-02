@@ -99,6 +99,7 @@ struct SKDGenOptions {
 	SKDString   environment;
 	SKDUint32   version;
 	SKDBool     es;
+	SKDBool     argument_buffers;
 	SKDBool     math_override;
 	SKDUint32   math_flags;
 	SKDOptFlags opt;

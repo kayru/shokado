@@ -1167,6 +1167,40 @@ def air_entries():
 			llvm_check(work('air') / name)
 
 
+# Every AIR entry point is generated with argument buffers too, one per set at the buffer of the
+# set's number. Stored handles and handles made from bits index the arrays of set 3 from buffer(3),
+# and keep their indices to be stored or converted to bits. Handles bound to the entry point can't
+# be stored.
+@test
+def air_argument_buffers():
+	more = entries('''
+		ray-query:cast ray-query:shadow ray-opaque:lit air-stored-handles:indexed
+		air-stored-handles:paired air-stored-handles:cast air-stored-handles:copied
+		air-stored-handles:called air-stored-handles:address''')
+	bound = entries('spirv-bindless:bound')
+	for case, name in [entry for entry in AIR_ENTRIES if entry not in bound] + more:
+		out = work('sets.%s.metallib' % name)
+		skd_llc('--target=air', '--argument-buffers', '--entry=' + name, compile(case, '--opt',
+			name='sets'), '-o', out)
+		expect(metallib('dump', out)).lacks(r'WRONG')
+		if llvm():
+			metallib('extract', out, work('air') / 'sets')
+			llvm_check(work('air') / 'sets' / name)
+	if llvm():
+		text = expect((work('air') / 'sets' / 'copied.ll').read_text())
+		text.has(r'phi \{ ')
+		text.has(r'store i64 ')
+		text = expect((work('air') / 'sets' / 'called.ll').read_text())
+		text.has(r'define internal <4 x float> @fetch[.0-9]*\(i32 %[0-9]+, .*, ptr addrspace\(2\) %[0-9]+\) ')
+		expect((work('air') / 'sets' / 'address.ll').read_text()).has(r'ptrtoint ptr addrspace\(1\) ')
+	sbc = compile('spirv-bindless', name='sets')
+	for case, name in bound:
+		expect.says(skd_llc, '--target=air', '--argument-buffers', '--entry=' + name, sbc, '-o', NULL,
+			error=r'is bound to the entry point and has no handle to store')
+	expect.says(skd_llc, '--target=spirv', '--argument-buffers', '--entry=shade', sbc, '-o', NULL,
+		error=r'--argument-buffers is only for the air target')
+
+
 # Every AIR entry point outside DXIL_MISSING is generated as raw and optimized DXIL too and must
 # pass dxv when it is found.
 @test

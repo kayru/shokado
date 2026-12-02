@@ -48,6 +48,7 @@ static int usage(void) {
 		"  --env=NAME\n"
 		"  --spirv=1.N\n"
 		"  --es\n"
+		"  --argument-buffers\n"
 		"  --math-flags=FLAGS\n"
 		"  --profile=PATH\n"));
 #define OPTION_PRINT(name) \
@@ -313,6 +314,8 @@ int main(int argc, char** argv) {
 			options.opt = SKD_OPT_ALL;
 		} else if (skd_string_equal(arg, SKD_STRING("--es"))) {
 			options.es = true;
+		} else if (skd_string_equal(arg, SKD_STRING("--argument-buffers"))) {
+			options.argument_buffers = true;
 		} else if (skd_string_begins(arg, SKD_STRING("--math-flags="))) {
 			if (!host_parse_math(value, &options.math_flags)) {
 				return usage();
@@ -349,6 +352,9 @@ int main(int argc, char** argv) {
 		return 2;
 	} else if (options.es && !glsl) {
 		skd_stream_print(host_stderr(), SKD_STRING("--es is only for the glsl target\n"));
+		return 2;
+	} else if (options.argument_buffers && !air) {
+		skd_stream_print(host_stderr(), SKD_STRING("--argument-buffers is only for the air target\n"));
 		return 2;
 	} else if (option_check(&options, glsl, spirv)) {
 		return 2;

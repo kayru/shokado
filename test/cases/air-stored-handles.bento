@@ -1,0 +1,82 @@
+// Stored handles and handles made from bits read through the arrays of set 3 with Metal argument
+// buffers, in the entry and in a function it calls.
+
+import std;
+
+[[layout(.Std430)]]
+struct Material {
+	albedo: [texture; 2]f32,
+	pair:   [sampled; 2]f32,
+	mask:   [image; 2]f32,
+	tint:   f32x4,
+}
+
+struct In {
+	[[storage(0)]] materials: [array; _]Material,
+	[[storage(1)]] out:       [array; _]f32x4,
+	[[sampler(0)]] linear:    sampler,
+}
+
+[[stage(.Compute), workgroup_size(4)]]
+fn indexed(cs: In) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let m = cs.materials[i];
+	let s = [sampled; 2]f32 { std::nuri(m.albedo), cs.linear };
+	cs.out[i] = s.sample(f32x2 { 0.5, 0.5 }, std::Level { 0.0 }) * m.tint;
+}
+
+[[stage(.Compute), workgroup_size(4)]]
+fn paired(cs: In) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let m = cs.materials[i];
+	let mask = std::nuri(m.mask);
+	mask[...u32x2 { 0, 0 }] = std::nuri(m.pair).sample(f32x2 { 0.5, 0.5 }, std::Level { 0.0 });
+}
+
+[[stage(.Compute), workgroup_size(4)]]
+fn cast(cs: In) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let texture = std::nuri(u32x2 { i, 0 } as [texture; 2]f32);
+	let pair = std::nuri(u32x4 { i, 0, 1, 0 } as [sampled; 2]f32);
+	let s = [sampled; 2]f32 { texture, cs.linear };
+	cs.out[i] = s.sample(f32x2 { 0.5, 0.5 }, std::Level { 0.0 }) + pair.sample(f32x2 { 0.5, 0.5 }, std::Level { 0.0 });
+}
+
+[[inline(false)]]
+fn fetch(linear: sampler, id: u32) -> f32x4 {
+	let texture = std::nuri(u32x2 { id, 0 } as [texture; 2]f32);
+	return [sampled; 2]f32 { texture, linear }.sample(f32x2 { 0.5, 0.5 }, std::Level { 0.0 });
+}
+
+[[stage(.Compute), workgroup_size(4)]]
+fn called(cs: In) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	cs.out[i] = fetch(cs.linear, i) + fetch(cs.linear, i + 1);
+}
+
+struct Copy {
+	[[storage(0)]] materials: [array; _]Material,
+	[[storage(1)]] copies:    [array; _]Material,
+	[[storage(2)]] bits:      [array; _]u32x4,
+}
+
+[[stage(.Compute), workgroup_size(4)]]
+fn copied(cs: Copy) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let m = cs.materials[i];
+	let pair = i % 2 == 0 ? cs.materials[i + 1].pair : m.pair;
+	cs.copies[i] = m;
+	cs.copies[i].pair = pair;
+	cs.bits[i] = pair as u32x4;
+}
+
+struct Scene {
+	[[scene(0)]]   world: scene,
+	[[storage(0)]] bits:  [array; _]u64,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn address(cs: Scene) {
+	let world = cs.world;
+	cs.bits[0] = world as u64;
+}

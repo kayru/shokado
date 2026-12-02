@@ -2259,7 +2259,7 @@ static const SKDLLVMBCTarget SKD_DXIL_TARGET = {
 	SKD_STRING_INIT("DXIL"), SKD_LLVMBC_LLVM37, 32, SKD_DXIL_SPACES, SKD_DXIL_FAST,
 	SKD_LLVMBC_SPLIT_AGGREGATES | SKD_LLVMBC_ZERO_UNDEF | SKD_LLVMBC_HIDDEN_CONTEXTS,
 	skd_dxil_prepare, skd_dxil_lower_argument, skd_dxil_bind, skd_dxil_lower_return,
-	skd_dxil_translate, SKD_NULLPTR, skd_dxil_lower_buffer
+	skd_dxil_translate, SKD_NULLPTR, skd_dxil_lower_buffer, SKD_NULLPTR, SKD_NULLPTR
 };
 
 static void skd_dxil_run(void* udata, SKDLLVMBCGen* gen, const SKDIRFunction* entry) {
