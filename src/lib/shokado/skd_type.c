@@ -646,7 +646,8 @@ void skd_type_derive(SKDType* type) {
 	const SKDBool handle = skd_type_is_handle(type);
 	const SKDBool sampled = skd_type_is_sampled(type);
 	const SKDBool has_underlying = kind == SKD_TYPE_KIND_ENUM || kind == SKD_TYPE_KIND_DOMAIN;
-	const SKDBool lone = kind == SKD_TYPE_KIND_SCALAR || has_underlying || handle;
+	const SKDBool lone = kind == SKD_TYPE_KIND_SCALAR || has_underlying || handle
+	                  || kind == SKD_TYPE_KIND_RAYQUERY;
 	const SKDLength n_parts = kind == SKD_TYPE_KIND_TABLE ? 2 : 1;
 	const SKDType* const member = repeats && count == n_parts
 		? skd_type_member(type, 0)
@@ -661,7 +662,7 @@ void skd_type_derive(SKDType* type) {
 	SKDUint32 flags = (kind == SKD_TYPE_KIND_PARAM ? SKD_TYPE_GENERIC : 0)
 	                | (handle ? SKD_TYPE_HANDLES : 0) | (texels ? SKD_TYPE_TEXELS : 0)
 	                | (dense ? SKD_TYPE_DENSE : 0) | (sampled ? SKD_TYPE_SAMPLED : 0);
-	SKDUint32 contents = scalar | 1u << (SKD_TYPE_CONTENT_KINDS + kind);
+	SKDUint64 contents = scalar | 1ull << (SKD_TYPE_CONTENT_KINDS + kind);
 	SKDUint32 leaves = member
 		? skd_type_saturate(member->leaves, length, true)
 		: (lone || kind == SKD_TYPE_KIND_PARAM ? 1 : 0);
@@ -675,7 +676,8 @@ void skd_type_derive(SKDType* type) {
 	SKDBool data = false;
 	SKDUint8 heap = kind == SKD_TYPE_KIND_SAMPLER
 		? 2
-		: kind == SKD_TYPE_KIND_IMAGE && type->as.image.kind != SKD_IMAGE_SAMPLED;
+		: kind == SKD_TYPE_KIND_ACCELERATION
+		  || (kind == SKD_TYPE_KIND_IMAGE && type->as.image.kind != SKD_IMAGE_SAMPLED);
 	for skd_slice_each(const SKDArg, arg, type->args) {
 		depth = SKD_MAX(depth, arg->type->depth + 1u);
 		flags |= arg->type->flags & SKD_TYPE_GENERIC;
@@ -1501,6 +1503,10 @@ void skd_type_print_open(SKDStream* stream, const SKDType* type, SKDTypes* open)
 		skd_type_print_open(stream, *skd_slice_data(type->parts), open);
 	} else if (type->kind == SKD_TYPE_KIND_SAMPLER) {
 		skd_stream_print(stream, SKD_STRING("sampler"));
+	} else if (type->kind == SKD_TYPE_KIND_ACCELERATION) {
+		skd_stream_print(stream, SKD_STRING("scene"));
+	} else if (type->kind == SKD_TYPE_KIND_RAYQUERY) {
+		skd_stream_print(stream, SKD_STRING("ray_query"));
 	}
 }
 

@@ -272,6 +272,8 @@ struct SKDSPIRV {
 	SKDVec(SKDSPIRVSelection)         selections;                        // ifs around the code being written, backed by a scratch arena of the context
 	SKDVec(SKDSPIRVLoop)              loops;                             // loops around that code, backed by a scratch arena of the context
 	SKDVec(SKDUint32)                 labels;                            // source blocks of the continue and break edges of each loop, backed by a scratch arena of the context
+	SKDVec(SKDIRQuery)                queries;                           // ray query of each value of the function, backed by a scratch arena of the context
+	SKDVec(SKDUint32)                 query_slots;                       // variable of each query slot, or 0, backed by a scratch arena of the context
 	SKDSPIRVSelection                 last_selection;                    // the if just finished, for the PHIs after it
 	SKDSPIRVLoop                      last_loop;                         // the loop just finished, for the PHIs after it
 	SKDUint32                         outputs[SKD_SPIRV_OUTPUT_LIMIT];   // Output variables of the entry, in field order
@@ -786,6 +788,11 @@ static SKDUint32 skd_spirv_type(SKDSPIRV* spirv, const SKDType* type, SKDSPIRVLa
 		}
 		const SKDUint32 word = skd_spirv_int(spirv, 32, false);
 		return skd_spirv_vector(spirv, word, skd_type_is_sampled(type) ? 4 : 2);
+	} else if (type->kind == SKD_TYPE_KIND_ACCELERATION) {
+		return skd_spirv_intern_type(spirv, SKD_SPV_OP_TYPE_ACCELERATION_STRUCTURE, SKD_NULLPTR, 0);
+	} else if (type->kind == SKD_TYPE_KIND_RAYQUERY) {
+		const SKDUint32 query = skd_spirv_intern_type(spirv, SKD_SPV_OP_TYPE_RAY_QUERY, SKD_NULLPTR, 0);
+		return skd_spirv_pointer(spirv, SKD_SPV_FUNCTION, query);
 	}
 	return 0;
 }
@@ -793,6 +800,8 @@ static SKDUint32 skd_spirv_type(SKDSPIRV* spirv, const SKDType* type, SKDSPIRVLa
 static SKDUint32 skd_spirv_opaque(SKDSPIRV* spirv, const SKDType* type, SKDUint32 format) {
 	if (type->kind == SKD_TYPE_KIND_SAMPLER) {
 		return skd_spirv_intern_type(spirv, SKD_SPV_OP_TYPE_SAMPLER, SKD_NULLPTR, 0);
+	} else if (type->kind == SKD_TYPE_KIND_ACCELERATION) {
+		return skd_spirv_type(spirv, type, SKD_SPV_NO_LAYOUT);
 	}
 	const SKDUint32 image = skd_spirv_image(spirv, type, format);
 	return type->as.image.kind == SKD_IMAGE_SAMPLED
@@ -2138,6 +2147,67 @@ static void skd_spirv_atomic(SKDSPIRV* spirv, const SKDIRInst* inst) {
 	spirv->values[result].id = skd_spirv_op(spirv, code, type, skd_array_begin(words), n_words);
 }
 
+// SPIR-V getters by IR opcode, from rqtype.
+static const SKDUint16 SKD_SPIRV_QUERY_GETTERS[] = {
+	SKD_SPV_OP_RAY_QUERY_TYPE, SKD_SPV_OP_RAY_QUERY_T, SKD_SPV_OP_RAY_QUERY_BARYCENTRICS,
+	SKD_SPV_OP_RAY_QUERY_FRONT_FACE, SKD_SPV_OP_RAY_QUERY_INSTANCE_ID,
+	SKD_SPV_OP_RAY_QUERY_CUSTOM_INDEX, SKD_SPV_OP_RAY_QUERY_PRIMITIVE_INDEX,
+	SKD_SPV_OP_RAY_QUERY_GEOMETRY_INDEX, SKD_SPV_OP_RAY_QUERY_OBJECT_ORIGIN,
+	SKD_SPV_OP_RAY_QUERY_OBJECT_DIRECTION, SKD_SPV_OP_RAY_QUERY_OBJECT_TO_WORLD,
+	SKD_SPV_OP_RAY_QUERY_WORLD_TO_OBJECT
+};
+
+static void skd_spirv_require_ray_query(SKDSPIRV* spirv) {
+	if (!spirv->environment->vulkan) {
+		skd_spirv_fail(spirv, "OpenGL has no ray queries");
+	} else if (!spirv->base.options->vk_ray_query) {
+		skd_spirv_fail(spirv, "ray queries need the option 'vk_ray_query'");
+	}
+	skd_spirv_require(spirv, SKD_GEN_EXT_RAY_QUERY);
+}
+
+// Candidate intersection types count from triangles at 0 in SPIR-V and from none at 0 in the IR.
+static void skd_spirv_ray_query(SKDSPIRV* spirv, const SKDIRInst* inst) {
+	const SKDIROpcode opcode = skd_ir_opcode(inst);
+	const SKDIRValue result = skd_ir_result(inst);
+	if (opcode == SKD_IR_RAYQUERY) {
+		const SKDSPIRVValue* const scene = &spirv->values[skd_ir_index(inst, 0)];
+		const SKDUint32 accel = skd_spirv_type(spirv, skd_spirv_operand_type(spirv, inst, 0),
+			SKD_SPV_NO_LAYOUT);
+		const SKDUint32 type = skd_spirv_intern_type(spirv, SKD_SPV_OP_TYPE_RAY_QUERY, SKD_NULLPTR, 0);
+		SKDUint32* const slot = &spirv->query_slots[spirv->queries[result].slot];
+		SKDUint32 words[8];
+		skd_spirv_require_ray_query(spirv);
+		*slot = *slot ? *slot : skd_spirv_local(spirv, type);
+		words[0] = *slot;
+		words[1] = scene->base ? skd_spirv_op1(spirv, SKD_SPV_OP_LOAD, accel, scene->base) : scene->id;
+		for (SKDLength i = 1; i < 7; i++) {
+			words[i + 1] = skd_spirv_operand(spirv, inst, i);
+		}
+		skd_spirv_emit(spirv, SKD_SPIRV_BODY, SKD_SPV_OP_RAY_QUERY_INITIALIZE, words, 8);
+		spirv->values[result].id = words[0];
+		return;
+	}
+	SKDUint32 words[2] = { skd_spirv_operand(spirv, inst, 0), 0 };
+	if (opcode == SKD_IR_RQPROCEED) {
+		const SKDUint32 type = skd_spirv_value_type(spirv, result);
+		spirv->values[result].id = skd_spirv_op1(spirv, SKD_SPV_OP_RAY_QUERY_PROCEED, type, words[0]);
+		return;
+	} else if (opcode == SKD_IR_RQCONFIRM) {
+		skd_spirv_emit(spirv, SKD_SPIRV_BODY, SKD_SPV_OP_RAY_QUERY_CONFIRM, words, 1);
+		return;
+	}
+	const SKDUint32 committed = skd_ir_index(inst, 1);
+	const SKDUint32 type = skd_spirv_value_type(spirv, result);
+	words[1] = skd_spirv_constant_u32(spirv, committed);
+	const SKDUint16 getter = SKD_SPIRV_QUERY_GETTERS[opcode - SKD_IR_RQTYPE];
+	SKDUint32 id = skd_spirv_op(spirv, getter, type, words, 2);
+	if (opcode == SKD_IR_RQTYPE && !committed) {
+		id = skd_spirv_op2(spirv, SKD_SPV_OP_I_ADD, type, id, skd_spirv_constant_u32(spirv, 1));
+	}
+	spirv->values[result].id = id;
+}
+
 static void skd_spirv_inst(SKDSPIRV* spirv, const SKDIRInst* inst, SKDIROpcode after) {
 	const SKDIROpcode opcode = skd_ir_opcode(inst);
 	const SKDIRValues operands = skd_ir_operands(inst);
@@ -2274,6 +2344,10 @@ static void skd_spirv_inst(SKDSPIRV* spirv, const SKDIRInst* inst, SKDIROpcode a
 	case SKD_IR_BARRIER: case SKD_IR_FENCE: skd_spirv_barrier(spirv, inst); break;
 	case SKD_IR_TEXEL: skd_spirv_texel_pointer(spirv, inst); break;
 	default:
+		if (skd_ir_is_ray_query(opcode)) {
+			skd_spirv_ray_query(spirv, inst);
+			break;
+		}
 		if (skd_ir_is_atomic(opcode)) {
 			skd_spirv_atomic(spirv, inst);
 			break;
@@ -2380,6 +2454,9 @@ static void skd_spirv_begin(SKDSPIRV* spirv, const SKDIRFunction* function) {
 	skd_vec_clear(spirv->labels);
 	skd_vec_resize(spirv->base.ctx, spirv->values, skd_slice_length(function->values));
 	skd_ir_visit(function, skd_ir_body(function), skd_spirv_mark_uses, spirv);
+	const SKDUint32 n_slots = skd_ir_find_query_slots(spirv->base.ctx, function, &spirv->queries);
+	skd_vec_resize(spirv->base.ctx, spirv->query_slots, n_slots);
+	skd_memory_fill(spirv->query_slots, 0, sizeof *spirv->query_slots * n_slots);
 }
 
 // Write the variables between the first label and the body.
@@ -2721,7 +2798,10 @@ static void skd_spirv_bound(SKDSPIRV* spirv, SKDUint32 index, SKDIRValue value) 
 		return;
 	} else if (binding.kind == SKD_IR_BIND_SAMPLER && !vulkan) {
 		skd_spirv_fail(spirv, "OpenGL has no separate samplers and binds '[sampled; N]T' instead");
-	} else if (!spirv->variable_of[index]) {
+	} else if (binding.kind == SKD_IR_BIND_ACCELERATION) {
+		skd_spirv_require_ray_query(spirv);
+	}
+	if (!spirv->variable_of[index]) {
 		SKDType alias = *global->symbol.type;
 		if (binding.kind == SKD_IR_BIND_TEXTURE && !vulkan) {
 			alias.as.image.kind = SKD_IMAGE_SAMPLED;
@@ -2939,6 +3019,7 @@ static void skd_spirv_write(SKDSPIRV* spirv, SKDStream* stream) {
 	V(o, functions, SKDUint32, 16) V(o, callees, SKDUint32, 16) V(o, interface, SKDUint32, 16) \
 	V(o, globals, SKDUint32, 16) V(o, selections, SKDSPIRVSelection, 16) \
 	V(o, loops, SKDSPIRVLoop, 8) V(o, labels, SKDUint32, 32) V(o, variable_of, SKDUint32, 16) \
+	V(o, queries, SKDIRQuery, 64) V(o, query_slots, SKDUint32, 4) \
 	V(o, blocks, SKDUint32, 16) V(o, access, SKDUint8, 16) V(o, samples, SKDUint8, 16) \
 	V(o, formats, SKDUint8, 16)
 

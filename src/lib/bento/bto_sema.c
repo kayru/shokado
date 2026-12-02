@@ -3530,12 +3530,43 @@ static const SKDType* bto_sema_instantiate(BTOSema* sema, const BTOSemaCall* c, 
 		: sema->types[BTO_SEMA_TYPE_VOID];
 }
 
+// A trace with a mask and flags also takes the parameters of the any_hit function after the hit.
+static const SKDType* bto_sema_callee_type(BTOSema* sema, const BTOSemaSymbol* symbol) {
+	const SKDType* const type = symbol->type;
+	const BTOASTNode* const any_hit = bto_ast_any_hit(sema->ast);
+	if (!bto_sema_ok(type) || bto_ast_intrinsic(symbol->node) != SKD_IR_INTRINSIC_TRACE || !any_hit
+	 || !bto_sema_ok(any_hit->resolved) || skd_slice_length(skd_type_params(type)) != 4)
+	{
+		return type;
+	}
+
+	const SKDTypes params = skd_type_params(type);
+	const SKDTypes extra = skd_type_params(any_hit->resolved);
+	const SKDLength n_extra = skd_slice_length(extra);
+	if (n_extra <= 1) {
+		return type;
+	}
+
+	SKDArena* const scratch = skd_acquire_scratch(sema->ctx);
+	const SKDLength count = 4 + n_extra - 1;
+	const SKDType** const types = BTO_SEMA_TEMP(sema, scratch, const SKDType*, count + 1);
+	types[0] = skd_type_result(type);
+	skd_memory_copy(types + 1, skd_slice_data(params), sizeof *types * 4);
+	skd_memory_copy(types + 5, skd_slice_data(extra) + 1, sizeof *types * (n_extra - 1));
+	SKDType value = skd_type_compose(SKD_TYPE_KIND_SIGNATURE, types, count + 1);
+	value.as.signature.arity = count;
+	const SKDType* const extended = bto_sema_intern(sema, value);
+	bto_sema_release(sema, scratch);
+	return extended;
+}
+
 static const SKDType* bto_sema_instantiate_callee(BTOSema* sema, const BTOSemaCall* c,
                                                   const BTOSemaSymbol* symbol, SKDBool complain,
                                                   const SKDType** instance)
 {
 	bto_sema_mark(sema, BTO_SEMA_PRIMITIVE, bto_ast_primitive(symbol->node));
-	const SKDType* const bound = bto_sema_instantiate(sema, c, symbol->type, complain, instance);
+	const SKDType* const callee = bto_sema_callee_type(sema, symbol);
+	const SKDType* const bound = bto_sema_instantiate(sema, c, callee, complain, instance);
 	bto_sema_mark(sema, BTO_SEMA_PRIMITIVE, false);
 	return bound;
 }
@@ -4301,12 +4332,124 @@ static const SKDType* bto_sema_check_call(BTOSema* sema, const BTOSemaCall* c, c
 	return bto_sema_then(result, bto_sema_check_const_args(sema, c, instance));
 }
 
+static const struct {
+	SKDString      name;
+	const SKDType* scalar;
+	SKDUint32      lanes;
+	SKDUint32      cols;
+} BTO_SEMA_HIT_FIELDS[] = {
+#define BTO(text, opcode, scalar, lanes, cols) \
+	{ SKD_STRING_INIT(text), &SKD_TYPE_##scalar, lanes, cols },
+#include "tab/hit.inl"
+};
+
+static SKDBool bto_sema_is_hit_field(SKDString name, const SKDType* field) {
+	for (SKDLength i = 0; i < SKD_COUNTOF(BTO_SEMA_HIT_FIELDS); i++) {
+		const SKDUint32 cols = BTO_SEMA_HIT_FIELDS[i].cols;
+		const SKDUint32 lanes = BTO_SEMA_HIT_FIELDS[i].lanes;
+		if (!skd_string_equal(name, BTO_SEMA_HIT_FIELDS[i].name)) {
+			continue;
+		} else if (skd_type_scalar_part(field) != BTO_SEMA_HIT_FIELDS[i].scalar) {
+			return false;
+		} else if (cols != 0) {
+			return field->kind == SKD_TYPE_KIND_MATRIX && skd_type_cols(field) == cols
+			    && skd_type_rows(field) == lanes;
+		}
+		return field->kind != SKD_TYPE_KIND_MATRIX && skd_type_lanes(field) == lanes;
+	}
+	return false;
+}
+
+static SKDBool bto_sema_is_hit(const SKDType* type) {
+	if (type->kind != SKD_TYPE_KIND_STRUCT) {
+		return false;
+	}
+	for (SKDLength n = skd_type_length(type), i = 0; i < n; i++) {
+		if (!bto_sema_is_hit_field(type->as.structure.names[i], skd_type_member(type, i))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static SKDBool bto_sema_is_ray(const SKDType* type) {
+	if (type->kind != SKD_TYPE_KIND_STRUCT || skd_type_length(type) != 4) {
+		return false;
+	}
+	const SKDType* const real = skd_type_member(type, 2);
+	for (SKDLength i = 0; i < 2; i++) {
+		const SKDType* const vector = skd_type_member(type, i);
+		if (vector->kind != SKD_TYPE_KIND_VECTOR || skd_type_lanes(vector) != 3
+		 || skd_type_scalar_part(vector) != real)
+		{
+			return false;
+		}
+	}
+	return (real == &SKD_TYPE_F32 || real == &SKD_TYPE_F16) && skd_type_member(type, 3) == real;
+}
+
+static SKDBool bto_sema_is_trace(const SKDType* fn) {
+	const SKDTypes params = skd_type_params(fn);
+	const SKDLength n = skd_slice_length(params);
+	return skd_slice_length(skd_type_generics(fn)) == 0 && n >= 2 && n <= 4
+	    && skd_slice_load(params, 0)->kind == SKD_TYPE_KIND_ACCELERATION
+	    && bto_sema_is_ray(skd_slice_load(params, 1))
+	    && (n < 3 || skd_slice_load(params, 2) == &SKD_TYPE_U32)
+	    && (n < 4 || skd_slice_load(params, 3) == &SKD_TYPE_U32)
+	    && bto_sema_is_hit(skd_type_result(fn));
+}
+
+static SKDBool bto_sema_is_constant_intrinsic(const BTOASTNode* fn) {
+	return bto_ast_attribute(fn, SKD_STRING("intrinsic"))
+	    && bto_ast_attribute(fn, SKD_STRING("const"));
+}
+
+static void bto_sema_check_any_hit(BTOSema* sema, BTOASTNode* fn) {
+	const BTOASTNode* const attr = bto_ast_attribute(fn, SKD_STRING("any_hit"));
+	if (!attr) {
+		return;
+	}
+
+	const BTOASTNode* const first = bto_ast_any_hit(sema->ast);
+	const SKDType* const type = fn->resolved;
+	if (first != fn) {
+		bto_sema_fail(sema, attr, "'{}' is the 'any_hit' function already", bto_ast_ref(first)->name);
+	} else if (bto_ast_templated(fn) || bto_ast_stage(fn) != SKD_IR_STAGE_NONE || bto_ast_with(fn)
+	        || (bto_sema_ok(type)
+	            && (skd_slice_length(skd_type_params(type)) == 0
+	             || !bto_sema_is_hit(skd_slice_load(skd_type_params(type), 0))
+	             || skd_type_result(type) != &SKD_TYPE_B32)))
+	{
+		bto_sema_fail(sema, fn, "an 'any_hit' function is a 'fn(hit: std::h32, ...) -> b32'");
+	}
+}
+
+static void bto_sema_check_trace(BTOSema* sema, BTOASTNode* call) {
+	const BTOASTNode* const any_hit = bto_ast_any_hit(sema->ast);
+	if (!any_hit || !bto_sema_ok(any_hit->resolved) || !bto_sema_ok(call->resolved)) {
+		return;
+	}
+	const SKDTypes params = skd_type_params(any_hit->resolved);
+	const SKDLength n_params = skd_slice_length(params);
+	const SKDLength n_args = skd_slice_length(skd_type_params(bto_ast_child(call, 0)->resolved));
+	const SKDString name = bto_ast_ref(any_hit)->name;
+	if (n_params == 0 || skd_slice_load(params, 0) != call->resolved) {
+		bto_sema_fail(sema, call, "'{}' doesn't take the '{}' that this trace returns", name,
+			call->resolved);
+	} else if (n_params > 1 && n_args != 4 + n_params - 1) {
+		bto_sema_fail(sema, call, "this trace needs a mask, flags, and the {} more arguments of '{}'",
+			(SKDUint64)(n_params - 1), name);
+	} else {
+		bto_sema_add_edge(sema, call, any_hit);
+	}
+}
+
 static SKDBool bto_sema_folds_call(BTOSema* sema, const BTOASTNode* call, const BTOASTNode* fn,
                                    const SKDType* instance)
 {
 	if (skd_type_is_generic(instance)) {
 		return false;
-	} else if (bto_ast_attribute(fn, SKD_STRING("intrinsic"))) {
+	} else if (bto_sema_is_constant_intrinsic(fn)) {
 		return true;
 	}
 	return bto_ast_attribute(fn, SKD_STRING("const")) && call->resolved->kind != SKD_TYPE_KIND_TUPLE
@@ -4327,6 +4470,9 @@ static const SKDType* bto_sema_record_call(BTOSema* sema, const BTOSemaCall* c,
 	}
 	if (bto_sema_check_operands(sema, call, fn)) {
 		bto_sema_add_edge(sema, call, fn);
+	}
+	if (bto_ast_intrinsic(fn) == SKD_IR_INTRINSIC_TRACE) {
+		bto_sema_check_trace(sema, call);
 	}
 	bto_sema_add_uses(sema, c, fn, instance);
 	return call->resolved;
@@ -6547,7 +6693,7 @@ static const SKDType* bto_sema_fold(BTOSema* sema, BTOASTNode* node) {
 		return bto_sema_fold_enumerator(sema, node);
 	} else if (node->kind == BTO_AST_CALL) {
 		const BTOASTNode* const fn = bto_ast_expr(node)->target;
-		const BTOASTNode* const intrinsic = fn
+		const BTOASTNode* const intrinsic = fn && bto_sema_is_constant_intrinsic(fn)
 			? bto_ast_attribute(fn, SKD_STRING("intrinsic"))
 			: SKD_NULLPTR;
 		const BTOASTNode* const callee = bto_ast_child(node, 0);
@@ -7954,7 +8100,7 @@ static const SKDType* bto_sema_find_binding(BTOSema* sema, BTOASTNode* field, SK
 
 static const SKDString BTO_SEMA_HANDLE_NAMES[] = {
 	SKD_STRING_INIT("an image"), SKD_STRING_INIT("a texture or a sampled texture"),
-	SKD_STRING_INIT("a sampler")
+	SKD_STRING_INIT("a sampler"), SKD_STRING_INIT("a scene")
 };
 
 static const SKDType* bto_sema_check_binding_type(BTOSema* sema, BTOASTNode* field,
@@ -8488,6 +8634,35 @@ static SKDBool bto_sema_check_opcode(BTOSema* sema, const BTOASTNode* attr,
 	return sema->errors == errors;
 }
 
+static void bto_sema_check_intrinsic(BTOSema* sema, BTOASTNode* fn, const BTOASTNode* intrinsic,
+                                     const BTOASTNode* constant)
+{
+	const SKDUint64 which = *skd_slice_data(bto_ast_child(intrinsic, 0)->constant->values);
+	if (which == SKD_IR_INTRINSIC_NONE || which >= SKD_IR_INTRINSIC_COUNT) {
+		bto_sema_fail(sema, intrinsic, "there is no intrinsic {}", which);
+		return;
+	}
+	const SKDString name = skd_ir_intrinsic_name((SKDIRIntrinsic)which);
+	const SKDBool computed = skd_ir_intrinsic_is_constant((SKDIRIntrinsic)which);
+	if (computed && !constant) {
+		bto_sema_fail(sema, intrinsic, "the intrinsic '{}' is a 'const fn'", name);
+	} else if (!computed && constant) {
+		bto_sema_fail(sema, intrinsic, "the intrinsic '{}' isn't a 'const fn'", name);
+	} else if (computed && bto_sema_ok(fn->resolved)
+	        && !bto_sema_layout_signature(sema, fn->resolved))
+	{
+		bto_sema_fail(sema, fn, "the intrinsic '{}' is a 'const fn[T: Any]() -> u32'", name);
+	} else if (which == SKD_IR_INTRINSIC_TRACE && bto_sema_ok(fn->resolved)
+	        && !bto_sema_is_trace(fn->resolved))
+	{
+		bto_sema_fail(sema, fn,
+			"the intrinsic 'trace' is a 'fn(scene, std::r32 or std::r16, optional u32 and u32) -> "
+			"std::h32'");
+	} else {
+		fn->constant = bto_ast_child(intrinsic, 0)->constant;
+	}
+}
+
 static void bto_sema_check_signature(BTOSema* sema, SKDLength idx) {
 	BTOSemaSymbol* const symbol = &sema->scopes[0].symbols[idx];
 	BTOASTNode* const fn = symbol->node;
@@ -8515,8 +8690,6 @@ static void bto_sema_check_signature(BTOSema* sema, SKDLength idx) {
 	        && bto_sema_passes_handles(fn->resolved))
 	{
 		bto_sema_fail(sema, fn, "a 'const fn' can't take or return a handle");
-	} else if (intrinsic && !constant) {
-		bto_sema_fail(sema, intrinsic, "only a 'const fn' can be an intrinsic");
 	} else if (opcode && constant) {
 		bto_sema_fail(sema, opcode, "a 'const fn' can't have an opcode");
 	} else if (!found && !bto_ast_body(fn) && constant) {
@@ -8527,15 +8700,12 @@ static void bto_sema_check_signature(BTOSema* sema, SKDLength idx) {
 		bto_sema_fail(sema, found, "a function with an opcode cannot have a body");
 	} else if (found && !bto_ast_child(found, 0)->constant) {
 		symbol->type = fn->resolved = &BTO_SEMA_POISON;
-	} else if (intrinsic && bto_sema_ok(fn->resolved)
-	        && !bto_sema_layout_signature(sema, fn->resolved))
-	{
-		const SKDUint64 which = *skd_slice_data(bto_ast_child(intrinsic, 0)->constant->values);
-		const SKDString name = skd_ir_intrinsic_name((SKDIRIntrinsic)which);
-		bto_sema_fail(sema, fn, "the intrinsic '{}' is a 'const fn[T: Any]() -> u32'", name);
+	} else if (intrinsic) {
+		bto_sema_check_intrinsic(sema, fn, intrinsic, constant);
 	} else if (found) {
 		fn->constant = bto_ast_child(found, 0)->constant;
 	}
+	bto_sema_check_any_hit(sema, fn);
 	const SKDUint64 number = fn->constant ? skd_slice_load(fn->constant->values, 0) : 0;
 	if (opcode && fn->constant && bto_sema_ok(fn->resolved)
 	 && !bto_sema_check_opcode(sema, opcode, fn->resolved, (SKDUint32)number))
@@ -8830,9 +9000,10 @@ static void bto_sema_import_function(BTOSema* sema, BTOASTNode* decl, const SKDI
 	node->op = fn->method ? BTO_TOKEN_DOT : 0;
 	const SKDBool opcode = fn->opcode != SKD_IR_NOP;
 	const SKDBool intrinsic = fn->intrinsic != SKD_IR_INTRINSIC_NONE;
-	if (opcode || skd_type_signature(fn->symbol.type)->as.signature.constant) {
+	const SKDBool constant = skd_type_signature(fn->symbol.type)->as.signature.constant;
+	if (opcode || intrinsic || constant) {
 		const SKDLocation loc = decl->location[0];
-		const SKDLength count = opcode ? 1 : 1 + intrinsic;
+		const SKDLength count = (SKDLength)(opcode || intrinsic) + constant;
 		BTOASTNode** const list = &bto_ast_decl(node)->attrs;
 		BTOASTNode* attrs[2] = { SKD_NULLPTR, SKD_NULLPTR };
 		const SKDUint64 number = opcode ? fn->opcode : fn->intrinsic;
@@ -8844,7 +9015,7 @@ static void bto_sema_import_function(BTOSema* sema, BTOASTNode* decl, const SKDI
 			bto_sema_clone_values(sema, node, sema->types[BTO_SEMA_TYPE_I32], &number, 1);
 			bto_ast_ref(attrs[0])->name = opcode ? SKD_STRING("opcode") : SKD_STRING("intrinsic");
 		}
-		if (!opcode) {
+		if (constant) {
 			bto_ast_ref(attrs[count - 1])->name = SKD_STRING("const");
 		}
 	}
@@ -9076,6 +9247,8 @@ static void bto_sema_register_builtins(BTOSema* sema) {
 	const SKDType sampler = skd_type_compose(SKD_TYPE_KIND_SAMPLER, SKD_NULLPTR, 0);
 	sema->types[BTO_SEMA_TYPE_SAMPLER] = bto_sema_intern(sema, sampler);
 	bto_sema_register_builtin(sema, sema->types[BTO_SEMA_TYPE_SAMPLER]);
+	const SKDType acceleration = skd_type_compose(SKD_TYPE_KIND_ACCELERATION, SKD_NULLPTR, 0);
+	bto_sema_register_builtin(sema, bto_sema_intern(sema, acceleration));
 	for (SKDLength n = SKD_COUNTOF(BTO_SEMA_ATTRS), i = 0; i < n; i++) {
 		bto_sema_add_member(sema, BTO_SEMA_ATTRS, BTO_SEMA_ATTRS[i].name, i);
 	}

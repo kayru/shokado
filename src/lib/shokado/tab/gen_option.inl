@@ -18,6 +18,7 @@ SKD(vk_shader_atomic_float,            1, NONE)       // VK_EXT_shader_atomic_fl
 SKD(vk_shader_atomic_float2,           1, NONE)       // VK_EXT_shader_atomic_float2, for minimums and maximums of 32-bit floats
 SKD(vk_shader_atomic_int64,            1, NONE)       // VK_KHR_shader_atomic_int64, core in Vulkan 1.2, for atomics on 64-bit integers
 SKD(vk_shader_subgroup_rotate,         1, SIMDROTATE) // VK_KHR_shader_subgroup_rotate, core in Vulkan 1.4, which is otherwise emulated with shuffles
+SKD(vk_ray_query,                      1, NONE)       // VK_KHR_ray_query
 SKD(vk_scalar_block_layout,            1, NONE)       // scalarBlockLayout of VK_EXT_scalar_block_layout, core in Vulkan 1.2, for scalar buffers
 SKD(vk_uniform_buffer_standard_layout, 1, NONE)       // uniformBufferStandardLayout of VK_KHR_uniform_buffer_standard_layout, core in Vulkan 1.2, for std430 constant buffers
 

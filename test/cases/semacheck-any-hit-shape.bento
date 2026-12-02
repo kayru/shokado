@@ -1,0 +1,6 @@
+import std;
+
+[[any_hit]]
+fn shaped(extra: u32) -> b32 { // error: an 'any_hit' function is a 'fn(hit: std::h32, ...) -> b32'
+	return true;
+}

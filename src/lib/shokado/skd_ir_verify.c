@@ -732,6 +732,48 @@ static SKDBool skd_ir_verify_kinds(const SKDType* type, SKDUint32 kinds, SKDUint
 		: skd_ir_verify_of(type, kinds, &scalar);
 }
 
+static SKDBool skd_ir_verify_ray_query(const SKDIRVerify* verify, const SKDIRInst* inst,
+                                       const SKDType* a, const SKDType* r)
+{
+	const SKDIROpcode opcode = skd_ir_opcode(inst);
+	const SKDBool query = a && a->kind == SKD_TYPE_KIND_RAYQUERY;
+	const SKDBool fixed = skd_ir_is_fixed(opcode, 1);
+	if (opcode == SKD_IR_RAYQUERY) {
+		const SKDType* const types[6] = {
+			&SKD_TYPE_U32, &SKD_TYPE_U32, SKD_NULLPTR, &SKD_TYPE_F32, SKD_NULLPTR, &SKD_TYPE_F32
+		};
+		for (SKDLength i = 0; i < 6; i++) {
+			const SKDType* const have = skd_ir_verify_operand(verify, inst, i + 1);
+			const SKDBool ok = types[i]
+				? have == types[i]
+				: skd_ir_verify_bits(have, SKD_IR_VERIFY_FLOAT, 3, 32);
+			if (!ok) {
+				return false;
+			}
+		}
+		return a && a->kind == SKD_TYPE_KIND_ACCELERATION && r && r->kind == SKD_TYPE_KIND_RAYQUERY;
+	} else if (!query || (fixed && skd_ir_index(inst, 1) > 1)) {
+		return false;
+	}
+	switch (opcode) {
+	case SKD_IR_RQCONFIRM: return true;
+	case SKD_IR_RQPROCEED: case SKD_IR_RQFRONTFACE:
+		return skd_ir_verify_bits(r, SKD_IR_VERIFY_BOOL, 1, 32);
+	case SKD_IR_RQTYPE: case SKD_IR_RQINSTANCE: case SKD_IR_RQINSTANCEID: case SKD_IR_RQPRIMITIVE:
+	case SKD_IR_RQGEOMETRY:
+		return skd_ir_verify_bits(r, SKD_IR_VERIFY_UINT, 1, 32);
+	case SKD_IR_RQDISTANCE:
+		return skd_ir_verify_bits(r, SKD_IR_VERIFY_FLOAT, 1, 32);
+	case SKD_IR_RQBARYCENTRICS: return skd_ir_verify_bits(r, SKD_IR_VERIFY_FLOAT, 2, 32);
+	case SKD_IR_RQOBJECTORIGIN: case SKD_IR_RQOBJECTDIRECTION:
+		return skd_ir_verify_bits(r, SKD_IR_VERIFY_FLOAT, 3, 32);
+	case SKD_IR_RQOBJECTTOWORLD: case SKD_IR_RQWORLDTOOBJECT:
+		return r && r->kind == SKD_TYPE_KIND_MATRIX && skd_type_scalar_part(r) == &SKD_TYPE_F32
+		    && skd_type_cols(r) == 4 && skd_type_rows(r) == 3;
+	default: return false;
+	}
+}
+
 static SKDBool skd_ir_verify_typing(const SKDIRVerify* verify, const SKDIRInst* inst) {
 	const SKDIROpcode opcode = skd_ir_opcode(inst);
 	const SKDIRValues operands = skd_ir_operands(inst);
@@ -744,22 +786,27 @@ static SKDBool skd_ir_verify_typing(const SKDIRVerify* verify, const SKDIRInst* 
 	SKDArg rows;
 	const SKDBool refers = opcode == SKD_IR_ALLOCA || opcode == SKD_IR_GLOBAL
 	                    || opcode == SKD_IR_ACCESS || opcode == SKD_IR_TEXEL;
-	// Out of range results are reported later, once results are defined.
+	// Out of range results are reported later, once results are defined. A ray query lives only in
+	// values made by rayquery and read by ray query instructions and calls.
 	for (SKDUint32 i = 0; i < results; i++) {
 		const SKDType* const type = skd_ir_verify_typeof(verify, result + i);
 		if (!type) {
 			return true;
 		} else if ((type->kind == SKD_TYPE_KIND_REFERENCE && !refers)
-		        || type->kind == SKD_TYPE_KIND_SIGNATURE || skd_type_is_function(type))
+		        || type->kind == SKD_TYPE_KIND_SIGNATURE || skd_type_is_function(type)
+		        || (skd_type_has_query(skd_type_nonref(type)) && opcode != SKD_IR_RAYQUERY))
 		{
 			return false;
 		}
 	}
+	const SKDBool queries = skd_ir_is_ray_query(opcode) || opcode == SKD_IR_CALL;
 	for skd_slice_enumerate(i, operands) {
 		const SKDType* const type = skd_ir_is_literal_at(inst, i)
 			? SKD_NULLPTR
 			: skd_ir_verify_typeof(verify, skd_slice_load(operands, i));
-		if (type && (type->kind == SKD_TYPE_KIND_SIGNATURE || skd_type_is_function(type))) {
+		if (type && (type->kind == SKD_TYPE_KIND_SIGNATURE || skd_type_is_function(type)
+		          || (skd_type_has_query(skd_type_nonref(type)) && !queries)))
+		{
 			return false;
 		}
 	}
@@ -893,10 +940,11 @@ static SKDBool skd_ir_verify_typing(const SKDIRVerify* verify, const SKDIRInst* 
 		return skd_ir_verify_query(verify, inst, a, r);
 	case SKD_IR_CALL: {
 		const SKDUint32 id = skd_ir_index(inst, 0);
-		const SKDType* const callee = skd_slice_load(verify->module->functions, id)->symbol.type;
+		const SKDIRFunction* const fn = skd_slice_load(verify->module->functions, id);
+		const SKDType* const callee = fn->symbol.type;
 		const SKDTypes params = skd_type_params(callee);
 		const SKDLength count = skd_slice_length(params);
-		return callee->kind == SKD_TYPE_KIND_SIGNATURE
+		return fn->intrinsic == SKD_IR_INTRINSIC_NONE && callee->kind == SKD_TYPE_KIND_SIGNATURE
 		    && skd_slice_length(skd_type_generics(callee)) == 0
 		    && skd_ir_verify_each(verify, inst, 1, count, skd_slice_data(params), SKD_NULLPTR)
 		    && skd_ir_verify_returns(verify, inst, skd_type_result(callee));
@@ -975,7 +1023,11 @@ static SKDBool skd_ir_verify_typing(const SKDIRVerify* verify, const SKDIRInst* 
 	}
 	case SKD_IR_PHI: return skd_ir_verify_all(verify, inst, 0, r, false);
 	case SKD_IR_IF: case SKD_IR_IF_CONST: return skd_ir_verify_lanes_of(a, SKD_IR_VERIFY_BOOL, 1);
-	default: return !skd_ir_is_atomic(opcode) || skd_ir_verify_atomic(verify, inst, a, r, kinds);
+	default:
+		if (skd_ir_is_ray_query(opcode)) {
+			return skd_ir_verify_ray_query(verify, inst, a, r);
+		}
+		return !skd_ir_is_atomic(opcode) || skd_ir_verify_atomic(verify, inst, a, r, kinds);
 	}
 }
 
@@ -1545,7 +1597,8 @@ static SKDBool skd_ir_verify_kind(const SKDType* type) {
 		}
 		return false;
 	}
-	case SKD_TYPE_KIND_SAMPLER: return n == 0;
+	case SKD_TYPE_KIND_SAMPLER: case SKD_TYPE_KIND_ACCELERATION: case SKD_TYPE_KIND_RAYQUERY:
+		return n == 0;
 	case SKD_TYPE_KIND_SPACE: return n == 0 && type->as.space < SKD_SPACE_COUNT;
 	case SKD_TYPE_KIND_PARAM:
 		return skd_ir_verify_param_type(type) && skd_ir_verify_values(type)
@@ -1945,7 +1998,7 @@ static void skd_ir_verify_signature(SKDIRVerify* verify, const SKDIRFunction* fn
 	} else if (fn->method > 1) {
 		skd_ir_verify_report(verify, "its method flag", "is neither set nor clear");
 	} else if (fn->intrinsic >= SKD_IR_INTRINSIC_COUNT
-	        || (fn->intrinsic != SKD_IR_INTRINSIC_NONE && !verify->generic))
+	        || (skd_ir_intrinsic_is_constant((SKDIRIntrinsic)fn->intrinsic) && !verify->generic))
 	{
 		skd_ir_verify_report(verify, "its intrinsic", "is none that exists, or not a template's");
 	} else if (verify->generic
@@ -1965,7 +2018,7 @@ static void skd_ir_verify_signature(SKDIRVerify* verify, const SKDIRFunction* fn
 	        || signature->kind != SKD_TYPE_KIND_SIGNATURE)
 	{
 		skd_ir_verify_report(verify, "its type", "is damaged or not a function's");
-	} else if (fn->intrinsic != SKD_IR_INTRINSIC_NONE
+	} else if (skd_ir_intrinsic_is_constant((SKDIRIntrinsic)fn->intrinsic)
 	        && (skd_slice_length(skd_type_generics(signature)) != 1
 	         || skd_slice_length(skd_type_params(signature)) != 0
 	         || skd_type_result(signature) != &SKD_TYPE_U32))

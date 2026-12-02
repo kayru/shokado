@@ -310,6 +310,8 @@ struct BTOParser {
 
 SKD_API SKDString bto_ast_kind_name(BTOASTKind kind);
 SKD_API const BTOASTNode* bto_ast_attribute(const BTOASTNode* node, SKDString name);
+SKD_API const BTOASTNode* bto_ast_any_hit(const BTOAST* ast);
+SKD_API SKDUint32 bto_ast_intrinsic(const BTOASTNode* fn);
 SKD_API SKDLength bto_ast_count_items(const BTOASTNode* list, SKDLength first);
 SKD_API BTOASTPart bto_ast_part_first(const BTOASTNode* list, SKDLength first);
 SKD_API BTOASTPart bto_ast_arg_first(const BTOASTNode* call);

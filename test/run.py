@@ -776,6 +776,75 @@ def atomics_air():
 		error=r'need Metal 3\.2')
 
 
+# Traces with and without an any_hit function, which may take arguments after the flags, in SPIR-V for every Vulkan release with the
+# vk_ray_query option, in DXIL, and in AIR, raw and optimized. Flags passed to a trace are joined
+# with the opaque flag of a module without an any_hit function. AIR assumes the geometry types a
+# trace doesn't skip. The candidate type is the IR's minus
+# one in SPIR-V and DXIL. Traces that are never live together share a ray query. OpenGL and GLSL
+# have no ray queries.
+@test
+def ray_query():
+	for opt in RAW_AND_OPT:
+		stem = 'ray.opt' if opt else 'ray.raw'
+		for case, name in entries('ray-query:cast ray-query:shadow ray-opaque:lit '
+			'ray-opaque:bounces ray-opaque:occluded ray-alpha:leaves'):
+			sbc = compile(case, *opt, name='%s.%s' % (stem, case))
+			for env in VULKAN_ENVIRONMENTS:
+				out = work('%s.%s.%s.spv' % (stem, name, env))
+				skd_llc('--target=spirv', '--env=' + env, '--vk-ray-query', '--entry=' + name, sbc,
+					'-o', out)
+				spirv_val(out, env)
+			# DXIL can't pass the hit to an any_hit function that isn't inlined yet.
+			if opt or case not in ('ray-query', 'ray-alpha'):
+				out = work('%s.%s.dxil' % (stem, name))
+				skd_llc('--target=dxil', '--entry=' + name, sbc, '-o', out)
+				dxv(out)
+			out = work('%s.%s.metallib' % (stem, name))
+			skd_llc('--target=air', '--entry=' + name, sbc, '-o', out)
+			expect(metallib('dump', out)).lacks(r'WRONG')
+			if llvm():
+				metallib('extract', out, work('air') / stem)
+				llvm_check(work('air') / stem / name)
+		if llvm():
+			text = expect((work('air') / stem / 'bounces.ll').read_text())
+			text.count(r'= call .*@air\.allocate_intersection_query', 1)
+		if llvm() and opt:
+			text = expect((work('air') / stem / 'occluded.ll').read_text())
+			text.has(r'i32 255, i32 0, i32 2, i32 2, i32 0, i32 1, i32 1, i32 -1, i32 -1, i32 0, '
+				r'i1 false, i1 true\)')
+		if found('spirv-dis'):
+			text = expect(spirv_dis(work('%s.bounces.vulkan1.2.spv' % stem)))
+			queries = {line.split()[1] for line in text.matching(r'OpRayQueryInitializeKHR ')}
+			expect_equal(len(queries), 1, 'ray queries of bounces')
+	if found('spirv-dis'):
+		text = expect(spirv_dis(work('ray.raw.shadow.vulkan1.2.spv')))
+		text.has(r'OpRayQueryInitializeKHR %[0-9]+ %[0-9]+ %uint_0 %uint_1 ')
+		text.has(r'OpIAdd %uint %[0-9]+ %uint_1$')
+		text.has(r'OpRayQueryConfirmIntersectionKHR ')
+		text = expect(spirv_dis(work('ray.opt.lit.vulkan1.2.spv')))
+		text.has(r'OpRayQueryInitializeKHR %[0-9]+ %[0-9]+ %uint_1 %uint_255 ')
+		text.lacks(r'OpRayQueryConfirmIntersectionKHR ')
+		text = expect(spirv_dis(work('ray.opt.occluded.vulkan1.2.spv')))
+		text.has(r'OpRayQueryInitializeKHR %[0-9]+ %[0-9]+ %uint_533 %uint_255 ')
+	sbc = work('ray.raw.ray-query.sbc')
+	expect.says(skd_llc, '--target=spirv', '--env=vulkan1.2', '--entry=cast', sbc, '-o', NULL,
+		error=r"ray queries need the option 'vk_ray_query'")
+	expect.says(skd_llc, '--target=spirv', '--env=opengl4.5', '--entry=cast', sbc, '-o', NULL,
+		error=r'OpenGL has no ray queries')
+	expect.says(skd_llc, '--entry=cast', sbc, '-o', NULL,
+		error=r"the GLSL target does not have 'rayquery'")
+
+
+# A trace with literal flags that skip boxes has only triangle candidates, and one that makes
+# triangles opaque has none, so its any_hit call is dropped.
+@test
+def ray_candidates():
+	ir = expect(opt_ir('ray-alpha'))
+	ir.count(r'= rqtype %r[0-9]+, \$0$', 1)
+	ir.count(r'= samplelod ', 2)
+	ir.count(r'^\s*rqconfirm ', 2)
+
+
 @test
 def simdgroup_broadcast():
 	ir = expect(opt_ir('simdgroup'))

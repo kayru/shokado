@@ -15,6 +15,7 @@ BTO(LAYOUT,           "layout",           BTO_SEMA_ON_STRUCT,                   
 BTO(INTERPOLATE,      "interpolate",      BTO_SEMA_ON_FIELD,                                                         NONE,     1, 1,                 INTERPOLATE, NONE)
 BTO(MATH,             "math",             BTO_SEMA_ON_FN | BTO_SEMA_ON_ENTRY | BTO_SEMA_ON_BLOCK,                    NONE,     0, SKD_IR_FAST_COUNT, MATH,        MATH)
 BTO(INLINE,           "inline",           BTO_SEMA_ON_FN,                                                            NONE,     1, 1,                 B32,         NONE)
+BTO(ANY_HIT,          "any_hit",          BTO_SEMA_ON_FN,                                                            NONE,     0, 0,                 NONE,        NONE)
 BTO(HEAP,             "heap",             BTO_SEMA_ON_FIELD,                                                         NONE,     0, 0,                 NONE,        NONE)
 BTO(ATTRIBUTE,        "attribute",        BTO_SEMA_ON_FIELD,                                                         NONE,     1, 1,                 U32,         NONE)
 BTO(CONTEXT,          "context",          BTO_SEMA_ON_FIELD,                                                         NONE,     1, 1,                 U32,         NONE)
@@ -25,5 +26,6 @@ BTO(CONSTANT,         "constant",         BTO_SEMA_ON_FIELD,                    
 BTO(IMAGE,            "image",            BTO_SEMA_ON_FIELD,                                                         NONE,     1, 1,                 U32,         NONE)
 BTO(TEXTURE,          "texture",          BTO_SEMA_ON_FIELD,                                                         NONE,     1, 1,                 U32,         NONE)
 BTO(SAMPLER,          "sampler",          BTO_SEMA_ON_FIELD,                                                         NONE,     1, 1,                 U32,         NONE)
+BTO(SCENE,            "scene",            BTO_SEMA_ON_FIELD,                                                         NONE,     1, 1,                 U32,         NONE)
 
 #undef BTO

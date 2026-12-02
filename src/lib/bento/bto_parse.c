@@ -51,6 +51,20 @@ const BTOASTNode* bto_ast_attribute(const BTOASTNode* node, SKDString name) {
 	return SKD_NULLPTR;
 }
 
+const BTOASTNode* bto_ast_any_hit(const BTOAST* ast) {
+	for skd_slice_each(BTOASTNode* const, decl, bto_ast_children(ast->root)) {
+		if ((*decl)->kind == BTO_AST_FN && bto_ast_attribute(*decl, SKD_STRING("any_hit"))) {
+			return *decl;
+		}
+	}
+	return SKD_NULLPTR;
+}
+
+SKDUint32 bto_ast_intrinsic(const BTOASTNode* fn) {
+	const SKDBool found = bto_ast_attribute(fn, SKD_STRING("intrinsic")) && fn->constant;
+	return found ? (SKDUint32)skd_slice_load(fn->constant->values, 0) : SKD_IR_INTRINSIC_NONE;
+}
+
 SKDLength bto_ast_count_items(const BTOASTNode* list, SKDLength first) {
 	SKDLength n_items = 0;
 	for (SKDLength n = list->count, i = first; i < n; i++) {

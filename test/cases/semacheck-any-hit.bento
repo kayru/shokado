@@ -1,0 +1,20 @@
+import std;
+
+struct Scene {
+	[[scene(0)]]   world: scene,
+	[[storage(0)]] uvs:   [array; _]f32x2,
+}
+
+[[any_hit]]
+fn cutout(hit: std::h32, uvs: &storage [array; _]f32x2, cutoff: f32) -> b32 {
+	return uvs[hit.primitive].x >= cutoff;
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn cast(cs: Scene) {
+	let ray = std::r32 { f32x3 { 0.0, 0.0, 0.0 }, f32x3 { 0.0, 0.0, 1.0 }, 0.0, 1.0 };
+	let a = std::trace(cs.world, ray, 0xff, 0, &cs.uvs, 0.5);
+	let b = std::trace(cs.world, ray); // error: this trace needs a mask, flags, and the 2 more arguments of 'cutout'
+	let c = std::trace(cs.world, ray, 0xff, 0, &cs.uvs); // error: no overload of 'std::trace' fits (scene, std::r32, integer literal, integer literal, &storage [array; _]f32x2) here
+	let d = std::trace(cs.world, ray, 0xff, 0, 0.5, &cs.uvs); // error: no overload of 'std::trace' fits (scene, std::r32, integer literal, integer literal, float literal, &storage [array; _]f32x2) here
+}

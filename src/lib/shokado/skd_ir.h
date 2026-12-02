@@ -70,7 +70,8 @@ enum SKDIREffect {
 	SKD_IR_EFFECT_PURE       = 0,
 	SKD_IR_EFFECT_CONVERGENT = 1u << 0,
 	SKD_IR_EFFECT_IMPURE     = 1u << 1,
-	SKD_IR_EFFECT_DERIVATIVE = 1u << 2
+	SKD_IR_EFFECT_DERIVATIVE = 1u << 2,
+	SKD_IR_EFFECT_READS      = 1u << 3
 };
 typedef enum SKDIREffect SKDIREffect;
 
@@ -176,6 +177,19 @@ enum SKDIRSample {
 	SKD_IR_SAMPLE_FETCHED  = 1u << 1
 };
 typedef enum SKDIRSample SKDIRSample;
+
+enum SKDIRRayFlag {
+	SKD_IR_RAY_OPAQUE         = 0x1,
+	SKD_IR_RAY_SKIP_TRIANGLES = 0x100,
+	SKD_IR_RAY_SKIP_BOXES     = 0x200
+};
+typedef enum SKDIRRayFlag SKDIRRayFlag;
+
+enum SKDIRCandidate {
+	SKD_IR_CANDIDATE_TRIANGLE = 1,
+	SKD_IR_CANDIDATE_BOX      = 2
+};
+typedef enum SKDIRCandidate SKDIRCandidate;
 
 enum SKDIRStage {
 #define SKD(name, ...) SKD_IR_STAGE_##name,
@@ -382,7 +396,9 @@ struct SKDIRBinding {
 
 struct SKDIRBindCounts {
 	SKDUint64 constants;
+	SKDUint64 storage;
 	SKDUint64 textures;
+	SKDUint64 images;
 	SKDUint64 samplers;
 };
 
@@ -598,6 +614,16 @@ SKD_INLINE void skd_ir_inst_nop(SKDIRInst* inst) {
 	inst->word = SKD_IR_NOP;
 }
 
+typedef struct SKDIRQuery SKDIRQuery;
+
+// The positions, in the order of skd_ir_visit, where the ray query a value holds is live, and the
+// slot of storage that the query takes. A value that holds no query has start 0.
+struct SKDIRQuery {
+	SKDUint32 start;
+	SKDUint32 end;
+	SKDUint32 slot;
+};
+
 SKD_INLINE SKDUint32 skd_ir_opcode_blocks(SKDIROpcode opcode) {
 	switch (opcode) {
 	case SKD_IR_IF:   case SKD_IR_IF_CONST:   return 2;
@@ -678,14 +704,23 @@ SKD_INLINE SKDIRInst* skd_ir_value_def(const SKDIRFunction* fn, SKDIRValue value
 }
 
 SKD_INLINE SKDUint64 skd_ir_bind_slot(SKDIRBindCounts counts, SKDIRBinding binding) {
-	const SKDUint64 offset = binding.kind == SKD_IR_BIND_STORAGE
-		? counts.constants
-		: (binding.kind == SKD_IR_BIND_IMAGE ? counts.textures : 0);
+	SKDUint64 offset = 0;
+	if (binding.kind == SKD_IR_BIND_STORAGE) {
+		offset = counts.constants;
+	} else if (binding.kind == SKD_IR_BIND_IMAGE) {
+		offset = counts.textures;
+	} else if (binding.kind == SKD_IR_BIND_ACCELERATION) {
+		offset = counts.textures + counts.images;
+	}
 	return binding.number + offset;
 }
 
+SKD_INLINE SKDBool skd_ir_is_ray_query(SKDUint32 opcode) {
+	return opcode >= SKD_IR_RAYQUERY && opcode <= SKD_IR_RQWORLDTOOBJECT;
+}
+
 SKD_INLINE SKDBool skd_ir_bind_is_handle(SKDIRBind kind) {
-	return kind >= SKD_IR_BIND_IMAGE && kind <= SKD_IR_BIND_SAMPLER;
+	return kind >= SKD_IR_BIND_IMAGE && kind <= SKD_IR_BIND_ACCELERATION;
 }
 
 SKD_INLINE SKDString skd_ir_opcode_name(SKDIROpcode opcode) {
@@ -759,6 +794,7 @@ SKD_API SKDUint32 skd_ir_result_count(const SKDIRModule* module, const SKDIRFunc
 SKD_API SKDString skd_ir_stage_name(SKDIRStage stage);
 SKD_API SKDString skd_ir_scope_name(SKDIRScope scope);
 SKDString skd_ir_intrinsic_name(SKDIRIntrinsic intrinsic);
+SKDBool skd_ir_intrinsic_is_constant(SKDIRIntrinsic intrinsic);
 SKDUint64 skd_ir_intrinsic_value(SKDIRIntrinsic intrinsic, const SKDType* type);
 SKD_API SKDBool skd_ir_stage_find(SKDString name, SKDIRStage* stage);
 SKD_API SKDString skd_ir_context_name(SKDIRContext context);
@@ -805,6 +841,8 @@ SKD_API SKDBool skd_ir_falls_through(const SKDIRFunction* function, const SKDIRI
 SKDBool skd_ir_has_const_ops(const SKDIRFunction* fn);
 const SKDIRGlobal* skd_ir_find_unset(const SKDIRModule* module, const SKDIRFunction* fn);
 void skd_ir_find_nonuniform(const SKDIRModule* module, const SKDIRFunction* fn, SKDBitset* values);
+SKDUint32 skd_ir_find_query_slots(SKDContext* ctx, const SKDIRFunction* fn,
+                                  SKDVec(SKDIRQuery)* queries);
 SKD_API SKDBool skd_ir_find_symbol(SKDIRModule* module, SKDContext* ctx, SKDString name,
                                    SKDIRSymbolKind kind, SKDLength* cursor, SKDUint32* id);
 const SKDIRGlobal* skd_ir_loaded_constant(const SKDIRModule* module, const SKDIRFunction* fn,

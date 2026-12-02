@@ -991,6 +991,130 @@ static void bto_build_contexts(BTOBuild* build, const SKDType* callee) {
 	}
 }
 
+static void bto_build_break_unless(BTOBuild* build, SKDIROperand go, SKDIRScope scope);
+
+static const struct {
+	SKDString   name;
+	SKDIROpcode opcode;
+} BTO_BUILD_HIT_FIELDS[] = {
+#define BTO(text, opcode, ...) { SKD_STRING_INIT(text), SKD_IR_##opcode },
+#include "tab/hit.inl"
+};
+
+static SKDIROperand bto_build_hit(BTOBuild* build, const SKDType* hit, SKDIROperand query,
+                                  SKDUint32 committed)
+{
+	SKDIRBuilder* const builder = &build->builder;
+	const SKDLength start = skd_vec_length(build->values);
+	const SKDIROperand operands[2] = { query, skd_ir_literal(committed) };
+	for (SKDLength n = skd_type_length(hit), i = 0; i < n; i++) {
+		const SKDType* const field = skd_type_member(hit, i);
+		SKDIROpcode getter = SKD_IR_NOP;
+		for (SKDLength k = 0; getter == SKD_IR_NOP && k < SKD_COUNTOF(BTO_BUILD_HIT_FIELDS); k++) {
+			if (skd_string_equal(hit->as.structure.names[i], BTO_BUILD_HIT_FIELDS[k].name)) {
+				getter = BTO_BUILD_HIT_FIELDS[k].opcode;
+			}
+		}
+
+		SKDIROperand value;
+		if (getter == SKD_IR_RQTYPE && !committed) {
+			value = skd_ir_build_b32(builder, 1);
+		} else if (getter == SKD_IR_RQTYPE) {
+			const SKDIROperand kind = bto_build_value(build, getter, &SKD_TYPE_U32, operands, 2);
+			value = bto_build_binary(build, SKD_IR_INE, field, kind, skd_ir_build_u32(builder, 0));
+		} else {
+			value = bto_build_value(build, getter, field, operands, 2);
+		}
+		bto_build_push(build, value);
+	}
+	return bto_build_construct(build, hit, start);
+}
+
+static SKDIROperand bto_build_ray_part(BTOBuild* build, SKDIROperand ray, const SKDType* type,
+                                       SKDLength index)
+{
+	const SKDType* const part = skd_type_member(type, index);
+	const SKDIROperand value = bto_build_extract(build, part, ray, index);
+	if (skd_type_scalar_part(part) == &SKD_TYPE_F32) {
+		return value;
+	}
+	const SKDScalarType f32 = SKD_TYPE_F32.as.scalar;
+	const SKDType* wide = &SKD_TYPE_F32;
+	if (part->kind == SKD_TYPE_KIND_VECTOR) {
+		skd_type_intern_vector(&build->builder.module->types, build->ctx, f32, 3, &wide);
+	}
+	return skd_ir_build_convert(&build->builder, value, part, wide);
+}
+
+// trace world, ray, mask, flags, rest -> q = rayquery; loop { if !rqproceed q break; if the
+// candidate is a triangle and any_hit(candidate, rest) { rqconfirm q } continue }, then the
+// committed hit. Without an any_hit function every triangle is opaque.
+static SKDIROperand bto_build_trace(BTOBuild* build, const SKDType* callee,
+                                    const SKDIROperand* args, SKDLength count)
+{
+	SKDIRBuilder* const builder = &build->builder;
+	const SKDType* const hit = skd_type_result(callee);
+	const SKDType* const ray = skd_slice_load(skd_type_params(callee), 1);
+	const BTOASTNode* const any_hit = bto_ast_any_hit(build->ast);
+	SKDUint32 id = 0;
+	const SKDBool calls = any_hit && skd_set_find(skd_pointer, &build->functions, any_hit, &id);
+	const SKDType* query = SKD_NULLPTR;
+	skd_type_intern(&builder->module->types, build->ctx,
+		skd_type_compose(SKD_TYPE_KIND_RAYQUERY, SKD_NULLPTR, 0), &query);
+	const SKDIROperand opaque = skd_ir_build_u32(builder, calls ? 0 : SKD_IR_RAY_OPAQUE);
+	const SKDIROperand flags = count >= 4
+		? bto_build_binary(build, SKD_IR_BOR, &SKD_TYPE_U32, args[3], opaque)
+		: opaque;
+	const SKDIROperand operands[7] = {
+		args[0],
+		flags,
+		count >= 3 ? args[2] : skd_ir_build_u32(builder, 0xff),
+		bto_build_ray_part(build, args[1], ray, 0),
+		bto_build_ray_part(build, args[1], ray, 2),
+		bto_build_ray_part(build, args[1], ray, 1),
+		bto_build_ray_part(build, args[1], ray, 3),
+	};
+	const SKDIROperand q = bto_build_value(build, SKD_IR_RAYQUERY, query, operands, 7);
+	const SKDUint32 body = skd_ir_build_loop(builder, SKD_IR_SCOPE_THREAD);
+	skd_ir_block_begin(builder, body);
+	const SKDIROperand more = bto_build_value(build, SKD_IR_RQPROCEED, &SKD_TYPE_B32, &q, 1);
+	bto_build_break_unless(build, more, SKD_IR_SCOPE_THREAD);
+	if (calls) {
+		const SKDIROperand candidate[2] = { q, skd_ir_literal(0) };
+		const SKDIROperand kind = bto_build_value(build, SKD_IR_RQTYPE, &SKD_TYPE_U32, candidate, 2);
+		const SKDIROperand triangle =
+			bto_build_binary(build, SKD_IR_IEQ, &SKD_TYPE_B32, kind,
+				skd_ir_build_u32(builder, SKD_IR_CANDIDATE_TRIANGLE));
+		const SKDUint32 then = skd_ir_build_if(builder, triangle, SKD_IR_SCOPE_THREAD);
+		skd_ir_block_begin(builder, then);
+		SKDIROperand call[SKD_IR_LIMIT];
+		const SKDLength rest = count > 4 ? count - 4 : 0;
+		call[0] = skd_ir_literal(id);
+		call[1] = bto_build_hit(build, hit, q, 0);
+		skd_memory_copy(call + 2, args + 4, sizeof(SKDIROperand) * rest);
+		const SKDType* const accepted = &SKD_TYPE_B32;
+		const SKDIRInst* const inst =
+			skd_ir_build(builder, SKD_IR_CALL, call, 2 + rest, &accepted, 1);
+		const SKDUint32 confirm = skd_ir_build_if(builder, skd_ir_value(skd_ir_result(inst)),
+			SKD_IR_SCOPE_THREAD);
+		skd_ir_block_begin(builder, confirm);
+		skd_ir_build(builder, SKD_IR_RQCONFIRM, &q, 1, SKD_NULLPTR, 0);
+		skd_ir_build_terminator(builder, SKD_IR_YIELD, SKD_NULLPTR, 0);
+		skd_ir_block_end(builder);
+		skd_ir_block_begin(builder, confirm + 1);
+		skd_ir_build_terminator(builder, SKD_IR_YIELD, SKD_NULLPTR, 0);
+		skd_ir_block_end(builder);
+		skd_ir_build_terminator(builder, SKD_IR_YIELD, SKD_NULLPTR, 0);
+		skd_ir_block_end(builder);
+		skd_ir_block_begin(builder, then + 1);
+		skd_ir_build_terminator(builder, SKD_IR_YIELD, SKD_NULLPTR, 0);
+		skd_ir_block_end(builder);
+	}
+	skd_ir_build_terminator(builder, SKD_IR_CONTINUE, SKD_NULLPTR, 0);
+	skd_ir_block_end(builder);
+	return bto_build_hit(build, hit, q, 1);
+}
+
 // Build a call from the arguments after start and return its first result. The others are the
 // values after it.
 static SKDIROperand bto_build_call(BTOBuild* build, BTOASTNode* call, SKDLength start) {
@@ -1007,7 +1131,10 @@ static SKDIROperand bto_build_call(BTOBuild* build, BTOASTNode* call, SKDLength 
 	const BTOASTNode* const target = bto_ast_expr(call)->target;
 	SKDIROperand operands[SKD_IR_LIMIT];
 	SKDUint32 id = 0;
-	if (!target) {
+	if (target && bto_ast_intrinsic(target) == SKD_IR_INTRINSIC_TRACE) {
+		skd_memory_copy(operands, build->values + start, sizeof(SKDIROperand) * count);
+		return bto_build_trace(build, type, operands, count);
+	} else if (!target) {
 		const SKDIROperand through = bto_build_expression(build, callee);
 		const SKDType* const param = skd_slice_load(builder->module->named, through.word);
 		const SKDIROperand* const args = build->values + start;

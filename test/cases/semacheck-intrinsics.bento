@@ -1,7 +1,9 @@
 import std;
 
 const fn later() -> u32 { return 1; }
-[[intrinsic(1)]] fn plain[T: Any]() -> u32; // error: only a 'const fn' can be an intrinsic
+[[intrinsic(1)]] fn plain[T: Any]() -> u32; // error: the intrinsic 'size_of' is a 'const fn'
+[[intrinsic(4)]] const fn traced[T: Any]() -> u32; // error: the intrinsic 'trace' isn't a 'const fn'
+[[intrinsic(4)]] fn traced(x: f32) -> f32; // error: the intrinsic 'trace' is a 'fn(scene, std::r32 or std::r16, optional u32 and u32) -> std::h32'
 [[intrinsic(1)]] const fn shaped(x: f32) -> u32; // error: the intrinsic 'size_of' is a 'const fn[T: Any]() -> u32'
 [[intrinsic(7)]] const fn missing[T: Any]() -> u32; // error: 7 is not a value of 'Intrinsic'
 const fn bare() -> u32; // error: 'const fn' 'bare' has no body and no intrinsic

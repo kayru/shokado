@@ -157,7 +157,7 @@ typedef enum SKDTypeFlag SKDTypeFlag;
 
 SKD_STATIC_ASSERT(SKD_TYPE_CONTENT_SCALARS + SKD_SCALAR_KIND_FLOAT < SKD_TYPE_CONTENT_KINDS,
 	SKDScalarKind);
-SKD_STATIC_ASSERT(SKD_TYPE_CONTENT_KINDS + SKD_TYPE_KIND_INFER < 32, SKDTypeKind);
+SKD_STATIC_ASSERT(SKD_TYPE_KIND_INFER < 32, SKDTypeKind);
 
 struct SKDType {
 	SKDTypeKind kind;
@@ -177,7 +177,7 @@ struct SKDType {
 		SKDImageType     image;
 		SKDParamType     param;
 	} as;
-	SKDUint32   contents; // Widths, then scalar kinds and type kinds of the type and its members
+	SKDUint64   contents; // Widths, then scalar kinds and type kinds of the type and its members
 	SKDUint32   leaves;   // Scalar lanes and handles in a value of the type, saturated
 	SKDUint32   nodes;    // Aggregates and lanes in a constant of the type, saturated
 	SKDUint32   align;
@@ -283,7 +283,8 @@ SKD_INLINE const SKDType* skd_type_signature(const SKDType* callee) {
 }
 
 SKD_INLINE SKDBool skd_type_is_handle(const SKDType* type) {
-	return type->kind == SKD_TYPE_KIND_IMAGE || type->kind == SKD_TYPE_KIND_SAMPLER;
+	return type->kind == SKD_TYPE_KIND_IMAGE || type->kind == SKD_TYPE_KIND_SAMPLER
+	    || type->kind == SKD_TYPE_KIND_ACCELERATION;
 }
 
 SKD_INLINE const SKDType* skd_type_space_of(const SKDType* reference) {
@@ -321,16 +322,20 @@ SKD_INLINE SKDBool skd_type_texels(const SKDType* type) {
 }
 
 SKD_INLINE SKDUint32 skd_type_widths(const SKDType* type) {
-	return type->contents & ((1u << SKD_TYPE_CONTENT_SCALARS) - 1);
+	return (SKDUint32)type->contents & ((1u << SKD_TYPE_CONTENT_SCALARS) - 1);
 }
 
 SKD_INLINE SKDUint32 skd_type_scalars(const SKDType* type) {
 	const SKDUint32 bits = SKD_TYPE_CONTENT_KINDS - SKD_TYPE_CONTENT_SCALARS;
-	return type->contents >> SKD_TYPE_CONTENT_SCALARS & ((1u << bits) - 1);
+	return (SKDUint32)(type->contents >> SKD_TYPE_CONTENT_SCALARS) & ((1u << bits) - 1);
 }
 
 SKD_INLINE SKDUint32 skd_type_kind_mask(const SKDType* type) {
-	return type->contents >> SKD_TYPE_CONTENT_KINDS;
+	return (SKDUint32)(type->contents >> SKD_TYPE_CONTENT_KINDS);
+}
+
+SKD_INLINE SKDBool skd_type_has_query(const SKDType* type) {
+	return (skd_type_kind_mask(type) & 1u << SKD_TYPE_KIND_RAYQUERY) != 0;
 }
 
 SKD_INLINE SKDBool skd_type_is_sampled(const SKDType* type) {

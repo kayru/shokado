@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Generator of a Bento source that calls every overload of std declared as an opcode. Each generic
 # overload is called once for each of a few types admitted by the bounds. Overloads with textures,
-# images, or 'const' parameters, const fns, and simdgroup and quad operations are skipped.
+# images, or 'const' parameters, and simdgroup and quad operations are skipped.
 import itertools
 import re
 import sys
@@ -72,8 +72,8 @@ def main():
 	calls = []
 	for line in lines:
 		code = line.split('//')[0].rstrip()
-		if not re.search(r'\bfn\b', code) or not code.startswith('[[') or 'export' not in code \
-				or re.search(r'\[(sampled|texture|image);', code) or 'const fn' in code \
+		if not re.search(r'\bfn\b', code) or not code.startswith('[[opcode(') \
+				or 'export' not in code or re.search(r'\[(sampled|texture|image);', code) \
 				or re.search(r'\bconst \w+:|\bfn (simdgroup|quad)_', code):
 			continue
 		match = DECLARATION.match(code)

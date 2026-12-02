@@ -253,7 +253,9 @@ static SKDBool skd_ir_pass_classify(void* udata, SKDIRInst* inst) {
 		: SKD_NULLPTR;
 	if (op == SKD_IR_CALL) {
 		skd_vec_push(fx->ctx, fx->callees, skd_ir_index(inst, 0));
-	} else if (op == SKD_IR_IMGLOAD || (op == SKD_IR_LOAD && !skd_type_in(ref, SKD_SPACE_CONSTANT))) {
+	} else if (op == SKD_IR_IMGLOAD || (effect & SKD_IR_EFFECT_READS)
+	        || (op == SKD_IR_LOAD && !skd_type_in(ref, SKD_SPACE_CONSTANT)))
+	{
 		*fx->effect |= SKD_IR_PASS_EFFECT_READS;
 	} else if ((effect & SKD_IR_EFFECT_IMPURE) && (op < SKD_IR_IF || op == SKD_IR_KILL)) {
 		*fx->effect |= SKD_IR_PASS_EFFECT_IMPURE;
@@ -322,8 +324,12 @@ void skd_ir_pass_effects(SKDIRPass* pass) {
 }
 
 SKDUint8 skd_ir_pass_effect_of(const SKDUint8* effects, const SKDIRInst* inst) {
-	const SKDUint32 effect = skd_ir_effect(inst) & (SKD_IR_EFFECT_IMPURE | SKD_IR_EFFECT_CONVERGENT);
-	return skd_ir_opcode(inst) == SKD_IR_CALL ? effects[skd_ir_index(inst, 0)] : (SKDUint8)effect;
+	const SKDUint32 effect = skd_ir_effect(inst);
+	const SKDUint32 kept = effect & (SKD_IR_EFFECT_IMPURE | SKD_IR_EFFECT_CONVERGENT);
+	const SKDUint32 reads = effect & SKD_IR_EFFECT_READS ? SKD_IR_PASS_EFFECT_READS : 0;
+	return skd_ir_opcode(inst) == SKD_IR_CALL
+		? effects[skd_ir_index(inst, 0)]
+		: (SKDUint8)(kept | reads);
 }
 
 SKDBool skd_ir_pass_generic(const SKDIRPass* pass, const SKDIRInst* inst) {

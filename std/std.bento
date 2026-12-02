@@ -619,3 +619,49 @@ export const IMAGE_MEMORY: u32 = 0x800;
 [[opcode(295)]] export fn quad_broadcast[T: BooleanLike](x: T, lane: u32) -> T;
 [[opcode(296)]] export fn quad_swap[T: NumericLike](x: T, const direction: Direction) -> T;
 [[opcode(296)]] export fn quad_swap[T: BooleanLike](x: T, const direction: Direction) -> T;
+
+export struct r32 {
+	origin:    f32x3,
+	direction: f32x3,
+	t_min:     f32,
+	t_max:     f32,
+}
+
+export struct r16 {
+	origin:    f16x3,
+	direction: f16x3,
+	t_min:     f16,
+	t_max:     f16,
+}
+
+export struct h32 {
+	found:            b32,
+	t:                f32,
+	barycentrics:     f32x2,
+	front:            b32,
+	instance:         u32,
+	instance_id:      u32,
+	primitive:        u32,
+	geometry:         u32,
+	object_origin:    f32x3,
+	object_direction: f32x3,
+	object_to_world:  f32x4x3,
+	world_to_object:  f32x4x3,
+}
+
+export const RAY_OPAQUE: u32 = 0x1;
+export const RAY_NO_OPAQUE: u32 = 0x2;
+export const RAY_FIRST_HIT: u32 = 0x4;
+export const RAY_CULL_BACK: u32 = 0x10;
+export const RAY_CULL_FRONT: u32 = 0x20;
+export const RAY_CULL_OPAQUE: u32 = 0x40;
+export const RAY_CULL_NO_OPAQUE: u32 = 0x80;
+export const RAY_SKIP_TRIANGLES: u32 = 0x100;
+export const RAY_SKIP_BOXES: u32 = 0x200;
+
+[[intrinsic(4)]] export fn trace(world: scene, ray: r32) -> h32;
+[[intrinsic(4)]] export fn trace(world: scene, ray: r32, mask: u32) -> h32;
+[[intrinsic(4)]] export fn trace(world: scene, ray: r32, mask: u32, flags: u32) -> h32;
+[[intrinsic(4)]] export fn trace(world: scene, ray: r16) -> h32;
+[[intrinsic(4)]] export fn trace(world: scene, ray: r16, mask: u32) -> h32;
+[[intrinsic(4)]] export fn trace(world: scene, ray: r16, mask: u32, flags: u32) -> h32;

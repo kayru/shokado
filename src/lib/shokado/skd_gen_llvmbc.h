@@ -188,6 +188,8 @@ SKDUint32 skd_llvmbc_struct(SKDLLVMBCGen* gen, const SKDUint32* fields, SKDLengt
                             SKDBool packed);
 SKDUint64 skd_llvmbc_intrinsic(SKDLLVMBCGen* gen, SKDString name, SKDUint32 result,
                                SKDLLVMBCValues args, SKDUint32 attributes);
+SKDUint64 skd_llvmbc_entry_intrinsic(SKDLLVMBCGen* gen, SKDString name, SKDUint32 result,
+                                     SKDLLVMBCValues args, SKDUint32 attributes);
 SKDUint64 skd_llvmbc_constant_int(SKDLLVMBCGen* gen, SKDUint32 bits, SKDUint64 value);
 SKDUint64 skd_llvmbc_constant_undef(SKDLLVMBCGen* gen, SKDUint32 type);
 SKDUint64 skd_llvmbc_constant_null(SKDLLVMBCGen* gen, SKDUint32 type);
@@ -201,6 +203,8 @@ SKDUint64 skd_llvmbc_extract_element_at(SKDLLVMBCGen* gen, SKDUint32 type, SKDUi
                                         SKDUint64 index);
 SKDUint64 skd_llvmbc_build_vector(SKDLLVMBCGen* gen, SKDUint32 type, SKDLLVMBCValues parts);
 SKDUint64 skd_llvmbc_op(SKDLLVMBCGen* gen, SKDIROpcode opcode, SKDUint64 a, SKDUint64 b);
+SKDUint64 skd_llvmbc_select(SKDLLVMBCGen* gen, SKDUint32 type, SKDUint64 condition, SKDUint64 yes,
+                            SKDUint64 no);
 SKDUint64 skd_llvmbc_cast(SKDLLVMBCGen* gen, SKDUint64 value, SKDUint32 type, SKDUint32 code);
 SKDUint64 skd_llvmbc_compare_null(SKDLLVMBCGen* gen, SKDUint64 value, SKDIROpcode opcode);
 SKDUint64 skd_llvmbc_atomic(SKDLLVMBCGen* gen, SKDLLVMBCAtomic operation, SKDUint64 pointer,

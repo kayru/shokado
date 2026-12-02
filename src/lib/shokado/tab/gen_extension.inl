@@ -37,6 +37,7 @@ SKD(DESCRIPTOR_ARRAY,    "",                                              0, "SP
 SKD(SAMPLED_INDEXING,    "",                                              0, "SPV_EXT_descriptor_indexing",          5307, 150, "")
 SKD(STORAGE_INDEXING,    "",                                              0, "SPV_EXT_descriptor_indexing",          5309, 150, "")
 SKD(BALLOT,              "",                                              0, "SPV_KHR_shader_ballot",                4423, 0,   "")
+SKD(RAY_QUERY,           "",                                              0, "SPV_KHR_ray_query",                    4472, 0,   "")
 SKD(DERIVATIVE,          "",                                              0, "",                                     51,   0,   "")
 SKD(QUERY,               "",                                              0, "",                                     50,   0,   "")
 SKD(SUBGROUP_VOTE,       "GL_KHR_shader_subgroup_vote",                   0, "",                                     62,   0,   "")

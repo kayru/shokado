@@ -36,7 +36,8 @@ enum SKDIRAt {
 	SKD_IR_AT_LANE, SKD_IR_AT_OTHER, SKD_IR_AT_COND, SKD_IR_AT_INDEX, SKD_IR_AT_I32, SKD_IR_AT_U32,
 	SKD_IR_AT_F32, SKD_IR_AT_PACKED, SKD_IR_AT_FIXED, SKD_IR_AT_SECOND, SKD_IR_AT_IF,
 	SKD_IR_AT_CALL, SKD_IR_AT_TYPED, SKD_IR_AT_INSERT, SKD_IR_AT_STORE, SKD_IR_AT_CONSTRUCT,
-	SKD_IR_AT_RETURN, SKD_IR_AT_SAMPLE, SKD_IR_AT_ATOMIC, SKD_IR_AT_UINDEX, SKD_IR_AT_MODE
+	SKD_IR_AT_RETURN, SKD_IR_AT_SAMPLE, SKD_IR_AT_ATOMIC, SKD_IR_AT_UINDEX, SKD_IR_AT_MODE,
+	SKD_IR_AT_RAY
 };
 typedef enum SKDIRAt SKDIRAt;
 
@@ -49,6 +50,7 @@ typedef enum SKDIRAt SKDIRAt;
 #define CONVERGENT SKD_IR_EFFECT_CONVERGENT
 #define IMPURE     SKD_IR_EFFECT_IMPURE
 #define DERIVATIVE SKD_IR_EFFECT_DERIVATIVE
+#define READS      SKD_IR_EFFECT_READS
 
 const SKDIROpcodeRow SKD_IR_OPCODES[] = {
 #define SKD(name, text, commutes, effect, results, least, most, types, kinds, op, bools, sints, \
@@ -61,6 +63,7 @@ const SKDIROpcodeRow SKD_IR_OPCODES[] = {
 #include "tab/ir_opcode.inl"
 };
 
+#undef READS
 #undef DERIVATIVE
 #undef IMPURE
 #undef CONVERGENT
@@ -629,6 +632,77 @@ void skd_ir_find_nonuniform(const SKDIRModule* module, const SKDIRFunction* fn, 
 	}
 }
 
+typedef struct SKDIRQueryWalk SKDIRQueryWalk;
+
+struct SKDIRQueryWalk {
+	SKDContext*          ctx;
+	const SKDIRFunction* fn;
+	SKDIRQuery*          queries;
+	SKDVec(SKDIRValue)*  order;
+	SKDUint32            at;
+};
+
+static void skd_ir_walk_queries(SKDIRQueryWalk* walk, const SKDIRBlock* block) {
+	for (; block; block = skd_ir_next(walk->fn, block)) {
+		for skd_slice_each(const SKDIRSlot, elem, block->insts) {
+			const SKDIRInst* const inst = elem->inst;
+			const SKDIROpcode opcode = skd_ir_opcode(inst);
+			const SKDUint32 first = ++walk->at;
+			for skd_slice_enumerate(i, skd_ir_operands(inst)) {
+				if (!skd_ir_is_literal_at(inst, i) && walk->queries[skd_ir_index(inst, i)].start) {
+					walk->queries[skd_ir_index(inst, i)].end = first;
+				}
+			}
+			if (opcode == SKD_IR_RAYQUERY) {
+				const SKDIRQuery query = { first, first, 0 };
+				walk->queries[skd_ir_result(inst)] = query;
+				skd_vec_push(walk->ctx, *walk->order, skd_ir_result(inst));
+			}
+			for (SKDUint32 m = skd_ir_opcode_blocks(opcode), j = 0; j < m; j++) {
+				skd_ir_walk_queries(walk, skd_ir_block(walk->fn, inst, j));
+			}
+			if (opcode != SKD_IR_LOOP && opcode != SKD_IR_LOOP_CONST) {
+				continue;
+			}
+			// A query from before a loop that the loop uses is live on every iteration.
+			for skd_vec_each(const SKDIRValue, value, *walk->order) {
+				SKDIRQuery* const query = &walk->queries[*value];
+				if (query->start < first && query->end > first) {
+					query->end = SKD_MAX(query->end, walk->at);
+				}
+			}
+		}
+	}
+}
+
+// Queries come in the order they start, and each takes the first slot that no live query holds.
+SKDUint32 skd_ir_find_query_slots(SKDContext* ctx, const SKDIRFunction* fn,
+                                  SKDVec(SKDIRQuery)* queries)
+{
+	const SKDLength n_values = skd_slice_length(fn->values);
+	SKDVec(SKDIRValue) order = skd_acquire_scratch_vec(ctx, SKDIRValue, 8);
+	SKDIRQueryWalk walk = { ctx, fn, SKD_NULLPTR, &order, 0 };
+	SKDUint32 n_slots = 0;
+	skd_vec_resize(ctx, *queries, n_values);
+	skd_memory_fill(*queries, 0, sizeof **queries * n_values);
+	walk.queries = *queries;
+	skd_ir_walk_queries(&walk, skd_ir_body(fn));
+	for skd_vec_enumerate(i, order) {
+		SKDIRQuery* const query = &(*queries)[order[i]];
+		SKDBool taken = true;
+		for (query->slot = 0; taken; query->slot += taken) {
+			taken = false;
+			for (SKDLength j = 0; j < i && !taken; j++) {
+				const SKDIRQuery* const before = &(*queries)[order[j]];
+				taken = before->slot == query->slot && before->end >= query->start;
+			}
+		}
+		n_slots = SKD_MAX(n_slots, query->slot + 1);
+	}
+	skd_release_scratch_vec(ctx, order);
+	return n_slots;
+}
+
 // Instructions are visited before the nested blocks, and blocks a branch leads to after the block
 // it ends. Null blocks are empty.
 SKDBool skd_ir_visit(const SKDIRFunction* fn, const SKDIRBlock* block, SKDIRVisit visit,
@@ -865,6 +939,10 @@ static const SKDType* skd_ir_position_type(const SKDIRModule* module, const SKDI
 	}
 	case SKD_IR_AT_I32: return &SKD_TYPE_I32;
 	case SKD_IR_AT_U32: return &SKD_TYPE_U32;
+	case SKD_IR_AT_RAY:
+		return index == 1 || index == 2
+			? &SKD_TYPE_U32
+			: (index == 4 || index == 6 ? &SKD_TYPE_F32 : SKD_NULLPTR);
 	case SKD_IR_AT_F32: return &SKD_TYPE_F32;
 	case SKD_IR_AT_PACKED: return index + 1 == skd_slice_length(operands)
 		? skd_ir_lane(r)
@@ -1923,12 +2001,21 @@ SKDString skd_ir_stage_name(SKDIRStage stage) {
 }
 
 static const SKDString SKD_IR_INTRINSICS[] = {
-#define SKD(name, text) SKD_STRING_INIT(text),
+#define SKD(name, text, constant) SKD_STRING_INIT(text),
+#include "tab/intrinsic.inl"
+};
+
+static const SKDBool SKD_IR_INTRINSIC_CONSTANT[] = {
+#define SKD(name, text, constant) constant,
 #include "tab/intrinsic.inl"
 };
 
 SKDString skd_ir_intrinsic_name(SKDIRIntrinsic intrinsic) {
 	return SKD_IR_INTRINSICS[intrinsic];
+}
+
+SKDBool skd_ir_intrinsic_is_constant(SKDIRIntrinsic intrinsic) {
+	return SKD_IR_INTRINSIC_CONSTANT[intrinsic];
 }
 
 SKDUint64 skd_ir_intrinsic_value(SKDIRIntrinsic intrinsic, const SKDType* type) {
@@ -2140,7 +2227,7 @@ void skd_ir_handles(const SKDIRModule* module, const SKDIRFunction* fn, SKDUint8
 }
 
 SKDIRBindCounts skd_ir_bind_counts(const SKDIRModule* module) {
-	SKDIRBindCounts counts = { 0, 0, 0 };
+	SKDIRBindCounts counts = { 0, 0, 0, 0, 0 };
 	for skd_slice_each(SKDIRGlobal* const, elem, module->globals) {
 		const SKDIRBinding binding = (*elem)->binding;
 		const SKDUint64 next = (SKDUint64)binding.number + 1;
@@ -2148,8 +2235,12 @@ SKDIRBindCounts skd_ir_bind_counts(const SKDIRModule* module) {
 			continue;
 		} else if (binding.kind == SKD_IR_BIND_CONSTANT || binding.kind == SKD_IR_BIND_HEAP) {
 			counts.constants = SKD_MAX(counts.constants, next);
+		} else if (binding.kind == SKD_IR_BIND_STORAGE) {
+			counts.storage = SKD_MAX(counts.storage, next);
 		} else if (binding.kind == SKD_IR_BIND_TEXTURE) {
 			counts.textures = SKD_MAX(counts.textures, next);
+		} else if (binding.kind == SKD_IR_BIND_IMAGE) {
+			counts.images = SKD_MAX(counts.images, next);
 		} else if (binding.kind == SKD_IR_BIND_SAMPLER) {
 			counts.samplers = SKD_MAX(counts.samplers, next);
 		}
@@ -2201,9 +2292,12 @@ void skd_ir_reach(const SKDIRModule* module, const SKDIRFunction* fn, SKDUint8* 
 }
 
 SKDBool skd_ir_bind_takes(SKDIRBind kind, const SKDType* type) {
-	return type->kind == SKD_TYPE_KIND_IMAGE
-		? kind == (type->as.image.kind == SKD_IMAGE_STORAGE ? SKD_IR_BIND_IMAGE : SKD_IR_BIND_TEXTURE)
-		: type->kind == SKD_TYPE_KIND_SAMPLER && kind == SKD_IR_BIND_SAMPLER;
+	if (type->kind == SKD_TYPE_KIND_IMAGE) {
+		const SKDBool storage = type->as.image.kind == SKD_IMAGE_STORAGE;
+		return kind == (storage ? SKD_IR_BIND_IMAGE : SKD_IR_BIND_TEXTURE);
+	}
+	return (type->kind == SKD_TYPE_KIND_SAMPLER && kind == SKD_IR_BIND_SAMPLER)
+	    || (type->kind == SKD_TYPE_KIND_ACCELERATION && kind == SKD_IR_BIND_ACCELERATION);
 }
 
 SKDBool skd_ir_bind_allowed(SKDIRBind kind, SKDIRBuiltin builtin, SKDIRStage stage, SKDBool output)

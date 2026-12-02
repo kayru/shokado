@@ -117,6 +117,8 @@ struct SKDAIR {
 	SKDVec(SKDAIRInfo)    struct_infos;
 	SKDTable              struct_info_ids;
 	SKDTable              memory_types;
+	SKDVec(SKDIRQuery)    queries;
+	SKDVec(SKDUint64)     query_slots;
 	SKDUint64             inputs[SKD_IR_CONTEXT_COUNT];
 	SKDUint32             result; // packed struct of the outputs, or void
 	const SKDAIRPlatform* platform;
@@ -362,6 +364,16 @@ static SKDUint32 skd_air_texture_pointer(SKDAIR* air, const SKDType* image, SKDB
 	return skd_llvmbc_pointer(air->llvm, skd_llvmbc_opaque(air->llvm, name), 1);
 }
 
+static SKDUint32 skd_air_scene_pointer(SKDAIR* air) {
+	const SKDString name = SKD_STRING("struct._instance_acceleration_structure_t");
+	return skd_llvmbc_pointer(air->llvm, skd_llvmbc_opaque(air->llvm, name), 1);
+}
+
+static SKDUint32 skd_air_query_pointer(SKDAIR* air) {
+	const SKDString name = SKD_STRING("struct._intersection_query_t");
+	return skd_llvmbc_pointer(air->llvm, skd_llvmbc_opaque(air->llvm, name), 0);
+}
+
 static SKDUint32 skd_air_sampler_pointer(SKDAIR* air) {
 	const SKDUint32 sampler = skd_llvmbc_opaque(air->llvm, SKD_STRING("struct._sampler_t"));
 	return skd_llvmbc_pointer(air->llvm, sampler, 2);
@@ -438,6 +450,8 @@ static SKDUint32 skd_air_arg_type(SKDAIR* air, SKDIRBinding binding, const SKDTy
 	const SKDBool buffer = skd_ir_bind_is_buffer((SKDIRBind)binding.kind);
 	if (sampler) {
 		return skd_air_sampler_pointer(air);
+	} else if (binding.kind == SKD_IR_BIND_ACCELERATION) {
+		return skd_air_scene_pointer(air);
 	} else if (skd_ir_bind_set((SKDIRBind)binding.kind) == SKD_IR_SET_TEXTURES) {
 		return skd_air_texture_pointer(air, target, compared);
 	} else if (!buffer || !skd_air_holds_handles(target)) {
@@ -455,6 +469,9 @@ static SKDUint64 skd_air_arg(SKDAIR* air, SKDIRBinding binding, const SKDType* t
 	if (sampler) {
 		set = SKD_IR_SET_SAMPLERS;
 		slot = air->counts.samplers + binding.number;
+	} else if (binding.kind == SKD_IR_BIND_ACCELERATION) {
+		set = SKD_IR_SET_BUFFERS;
+		slot = air->counts.constants + air->counts.storage + binding.number;
 	} else {
 		set = skd_ir_bind_set((SKDIRBind)binding.kind);
 		slot = skd_ir_bind_slot(air->counts, binding);
@@ -768,6 +785,12 @@ static SKDUint64 skd_air_argument(SKDAIR* air, SKDLength index) {
 		skd_air_add_pair(gen, "air.location_index", skd_llvmbc_int_node(gen, 32, arg->slot));
 		skd_llvmbc_add_int(gen, 32, 1);
 		kind = skd_llvmbc_string(gen, "sampler");
+	} else if (binding.kind == SKD_IR_BIND_ACCELERATION) {
+		skd_llvmbc_add_string(gen, "air.instance_acceleration_structure");
+		skd_air_add_pair(gen, "air.location_index", skd_llvmbc_int_node(gen, 32, arg->slot));
+		skd_llvmbc_add_int(gen, 32, 1);
+		skd_llvmbc_add_string(gen, "air.read");
+		kind = skd_llvmbc_string(gen, "acceleration_structure<instancing>");
 	} else if (skd_ir_bind_set((SKDIRBind)binding.kind) == SKD_IR_SET_TEXTURES) {
 		const SKDType* const image = skd_type_nonref(arg->type);
 		const SKDString access = SKD_AIR_ACCESSES[skd_air_access(image)];
@@ -1166,6 +1189,10 @@ static SKDUint32 skd_air_lower_resource(void* udata, const SKDType* type) {
 	SKDAIR* const air = (SKDAIR*)udata;
 	if (type->kind == SKD_TYPE_KIND_SAMPLER) {
 		return skd_air_sampler_pointer(air);
+	} else if (type->kind == SKD_TYPE_KIND_ACCELERATION) {
+		return skd_air_scene_pointer(air);
+	} else if (type->kind == SKD_TYPE_KIND_RAYQUERY) {
+		return skd_air_query_pointer(air);
 	}
 	const SKDUint32 texture = skd_air_texture_pointer(air, type, false);
 	if (!skd_type_is_sampled(type)) {
@@ -1785,6 +1812,167 @@ static SKDUint64 skd_air_atomic(SKDAIR* air, SKDAIROp op, const SKDIRInst* inst)
 	return result;
 }
 
+// AIR names of each getter for the candidate and the committed intersection, indexed by opcode.
+static const SKDString SKD_AIR_QUERY_GETTERS[][2] = {
+	{ SKD_STRING_INIT("get_candidate_intersection_type"),
+	  SKD_STRING_INIT("get_committed_intersection_type") },
+	{ SKD_STRING_INIT("get_candidate_triangle_distance"),
+	  SKD_STRING_INIT("get_committed_distance") },
+	{ SKD_STRING_INIT("get_candidate_triangle_barycentric_coord"),
+	  SKD_STRING_INIT("get_committed_triangle_barycentric_coord") },
+	{ SKD_STRING_INIT("is_candidate_triangle_front_facing"),
+	  SKD_STRING_INIT("is_committed_triangle_front_facing") },
+	{ SKD_STRING_INIT("get_candidate_instance_id"), SKD_STRING_INIT("get_committed_instance_id") },
+	{ SKD_STRING_INIT("get_candidate_user_instance_id"),
+	  SKD_STRING_INIT("get_committed_user_instance_id") },
+	{ SKD_STRING_INIT("get_candidate_primitive_id"),
+	  SKD_STRING_INIT("get_committed_primitive_id") },
+	{ SKD_STRING_INIT("get_candidate_geometry_id"), SKD_STRING_INIT("get_committed_geometry_id") },
+	{ SKD_STRING_INIT("get_candidate_ray_origin"), SKD_STRING_INIT("get_committed_ray_origin") },
+	{ SKD_STRING_INIT("get_candidate_ray_direction"),
+	  SKD_STRING_INIT("get_committed_ray_direction") },
+	{ SKD_STRING_INIT("get_candidate_object_to_world_transform"),
+	  SKD_STRING_INIT("get_committed_object_to_world_transform") },
+	{ SKD_STRING_INIT("get_candidate_world_to_object_transform"),
+	  SKD_STRING_INIT("get_committed_world_to_object_transform") }
+};
+
+static void skd_air_prepare(void* udata, const SKDIRFunction* function) {
+	SKDAIR* const air = (SKDAIR*)udata;
+	const SKDUint32 n_slots = skd_ir_find_query_slots(air->base.ctx, function, &air->queries);
+	skd_vec_resize(air->base.ctx, air->query_slots, n_slots);
+	for (SKDUint32 i = 0; i < n_slots; i++) {
+		air->query_slots[i] = SKD_LLVMBC_NOTHING;
+	}
+}
+
+static SKDUint64 skd_air_query_call(SKDAIR* air, SKDString what, SKDUint32 result,
+                                    SKDLLVMBCValues args, SKDBool reads)
+{
+	SKDLLVMBCGen* const gen = air->llvm;
+	const SKDString name =
+		skd_llvmbc_format(gen, "air.{}_intersection_query.instancing.triangle_data", what);
+	const SKDUint32 attributes = reads
+		? SKD_LLVMBC_NOUNWIND | SKD_LLVMBC_READONLY | SKD_LLVMBC_ARGMEMONLY | SKD_LLVMBC_WILLRETURN
+		: SKD_LLVMBC_NOUNWIND | SKD_LLVMBC_WILLRETURN;
+	const SKDUint64 call = skd_llvmbc_intrinsic(gen, name, result, args, attributes);
+	return result ? call : SKD_LLVMBC_NOTHING;
+}
+
+static void skd_air_deallocate(SKDAIR* air) {
+	for skd_vec_each(const SKDUint64, query, air->query_slots) {
+		const SKDLLVMBCValues args = { query, 1 };
+		if (*query != SKD_LLVMBC_NOTHING) {
+			skd_air_query_call(air, SKD_STRING("deallocate"), 0, args, false);
+		}
+	}
+}
+
+// Returns 1 when the first flag is set, 2 when the second is, and 0 otherwise, as the intersection
+// parameters of AIR encode them.
+static SKDUint32 skd_air_ray_pick(SKDUint32 bits, SKDUint32 one, SKDUint32 two) {
+	if (bits & one) {
+		return 1;
+	}
+	return bits & two ? 2 : 0;
+}
+
+static SKDUint64 skd_air_ray_choice(SKDAIR* air, const SKDIRInst* inst, SKDUint32 one,
+                                    SKDUint32 two)
+{
+	SKDLLVMBCGen* const gen = air->llvm;
+	if (skd_ir_is_literal_at(inst, 1)) {
+		return skd_air_i32(air, skd_air_ray_pick(skd_ir_index(inst, 1), one, two));
+	}
+
+	const SKDUint32 i32 = skd_llvmbc_int(gen, 32);
+	const SKDUint64 flags = skd_llvmbc_value(gen, inst, 1);
+	const SKDUint64 first = skd_llvmbc_op(gen, SKD_IR_BAND, flags, skd_air_i32(air, one));
+	const SKDUint64 second = skd_llvmbc_op(gen, SKD_IR_BAND, flags, skd_air_i32(air, two));
+	const SKDUint64 has_first = skd_llvmbc_compare_null(gen, first, SKD_IR_INE);
+	const SKDUint64 has_second = skd_llvmbc_compare_null(gen, second, SKD_IR_INE);
+	const SKDUint64 other = skd_llvmbc_select(gen, i32, has_second, skd_air_i32(air, 2),
+		skd_air_i32(air, 0));
+	return skd_llvmbc_select(gen, i32, has_first, skd_air_i32(air, 1), other);
+}
+
+// The geometry types a query assumes are those it doesn't skip: triangles 1, boxes 2, both 3.
+static SKDUint64 skd_air_trace(SKDAIR* air, const SKDIRInst* inst) {
+	SKDLLVMBCGen* const gen = air->llvm;
+	const SKDUint32 pointer = skd_air_query_pointer(air);
+	const SKDString allocate =
+		SKD_STRING("air.allocate_intersection_query.instancing.triangle_data");
+	const SKDLLVMBCValues none = { SKD_NULLPTR, 0 };
+	SKDUint64* const slot = &air->query_slots[air->queries[skd_ir_result(inst)].slot];
+	if (*slot == SKD_LLVMBC_NOTHING) {
+		*slot = skd_llvmbc_entry_intrinsic(gen, allocate, pointer, none,
+			SKD_LLVMBC_NOUNWIND | SKD_LLVMBC_WILLRETURN);
+	}
+	const SKDUint64 query = *slot;
+	const SKDBool literal = skd_ir_is_literal_at(inst, 1);
+	const SKDUint32 bits = literal ? skd_ir_index(inst, 1) : 0;
+	const SKDUint64 flags = skd_llvmbc_value(gen, inst, 1);
+	const SKDUint64 any = literal
+		? skd_llvmbc_constant_int(gen, 1, (bits & 0x4) != 0)
+		: skd_llvmbc_compare_null(gen, skd_llvmbc_op(gen, SKD_IR_BAND, flags, skd_air_i32(air, 0x4)),
+			SKD_IR_INE);
+	const SKDUint64 skipped = skd_air_ray_choice(air, inst, 0x100, 0x200);
+	const SKDUint64 assumed = literal
+		? skd_air_i32(air, 3 - skd_air_ray_pick(bits, 0x100, 0x200))
+		: skd_llvmbc_op(gen, SKD_IR_ISUB, skd_air_i32(air, 3), skipped);
+	const SKDUint64 args[18] = {
+		query, skd_llvmbc_value(gen, inst, 3), skd_llvmbc_value(gen, inst, 5),
+		skd_llvmbc_value(gen, inst, 4), skd_llvmbc_value(gen, inst, 6), skd_llvmbc_value(gen, inst, 0),
+		skd_llvmbc_value(gen, inst, 2), skd_air_i32(air, 0), skd_air_ray_choice(air, inst, 0x20, 0x10),
+		skipped, skd_air_ray_choice(air, inst, 0x40, 0x80),
+		skd_air_ray_choice(air, inst, 0x1, 0x2), assumed, skd_air_i32(air, 0xffffffffu),
+		skd_air_i32(air, 0xffffffffu), skd_air_i32(air, 0), skd_llvmbc_constant_int(gen, 1, 0), any
+	};
+	const SKDLLVMBCValues values = { args, 18 };
+	skd_air_query_call(air, SKD_STRING("reset"), 0, values, false);
+	return query;
+}
+
+// AIR returns transforms as a struct of four columns, and the IR lowers matrices to arrays.
+static SKDUint64 skd_air_query_matrix(SKDAIR* air, const SKDIRInst* inst, SKDString what,
+                                      SKDLLVMBCValues args)
+{
+	SKDLLVMBCGen* const gen = air->llvm;
+	const SKDUint32 lane = skd_llvmbc_scalar(gen, SKD_TYPE_F32.as.scalar);
+	const SKDUint32 column = skd_llvmbc_vector(gen, 3, lane);
+	const SKDUint32 columns[4] = { column, column, column, column };
+	const SKDUint32 returned = skd_llvmbc_struct(gen, columns, 4, false);
+	const SKDUint64 parts = skd_air_query_call(air, what, returned, args, true);
+	const SKDUint32 lowered = skd_llvmbc_lower(gen, skd_llvmbc_result_type(gen, inst));
+	SKDUint64 matrix = skd_llvmbc_constant_undef(gen, lowered);
+	for (SKDUint32 i = 0; i < 4; i++) {
+		const SKDUint64 part = skd_llvmbc_extract_value(gen, column, parts, i);
+		matrix = skd_llvmbc_insert_value(gen, matrix, part, i);
+	}
+	return matrix;
+}
+
+static SKDUint64 skd_air_ray_query(SKDAIR* air, const SKDIRInst* inst) {
+	SKDLLVMBCGen* const gen = air->llvm;
+	const SKDIROpcode opcode = skd_ir_opcode(inst);
+	if (opcode == SKD_IR_RAYQUERY) {
+		return skd_air_trace(air, inst);
+	}
+	const SKDUint64 query = skd_llvmbc_value(gen, inst, 0);
+	const SKDLLVMBCValues values = { &query, 1 };
+	if (opcode == SKD_IR_RQPROCEED) {
+		return skd_air_query_call(air, SKD_STRING("next"), skd_llvmbc_int(gen, 1), values, false);
+	} else if (opcode == SKD_IR_RQCONFIRM) {
+		return skd_air_query_call(air, SKD_STRING("commit_triangle_intersection"), 0, values, false);
+	}
+	const SKDString what = SKD_AIR_QUERY_GETTERS[opcode - SKD_IR_RQTYPE][skd_ir_index(inst, 1) != 0];
+	if (opcode == SKD_IR_RQOBJECTTOWORLD || opcode == SKD_IR_RQWORLDTOOBJECT) {
+		return skd_air_query_matrix(air, inst, what, values);
+	}
+	const SKDUint32 lowered = skd_llvmbc_lower(gen, skd_llvmbc_result_type(gen, inst));
+	return skd_air_query_call(air, what, lowered, values, true);
+}
+
 static SKDUint64 skd_air_translate(void* udata, const SKDIRInst* inst) {
 	SKDAIR* const air = (SKDAIR*)udata;
 	SKDLLVMBCGen* const gen = air->llvm;
@@ -1805,6 +1993,11 @@ static SKDUint64 skd_air_translate(void* udata, const SKDIRInst* inst) {
 		return skd_air_sampled(air, inst);
 	} else if (opcode == SKD_IR_BITCAST) {
 		return skd_air_bitcast(air, inst);
+	} else if (skd_ir_is_ray_query(opcode)) {
+		return skd_air_ray_query(air, inst);
+	} else if (opcode == SKD_IR_RETURN) {
+		skd_air_deallocate(air);
+		return 0;
 	} else if (op == SKD_AIR_OP_NONE) {
 		return 0;
 	} else if (op >= SKD_AIR_OP_ATOMIC_LOAD) {
@@ -1830,7 +2023,7 @@ static SKDUint64 skd_air_translate(void* udata, const SKDIRInst* inst) {
 static const SKDLLVMBCTarget SKD_AIR_TARGET = {
 	SKD_STRING_INIT("AIR"), SKD_LLVMBC_LLVM13, 64, SKD_AIR_SPACES, SKD_AIR_FAST,
 	SKD_LLVMBC_HIDDEN_CONTEXTS | SKD_LLVMBC_HIDDEN_GLOBALS,
-	SKD_NULLPTR, skd_air_lower_argument, skd_air_bind, skd_air_lower_return, skd_air_translate,
+	skd_air_prepare, skd_air_lower_argument, skd_air_bind, skd_air_lower_return, skd_air_translate,
 	skd_air_lower_resource, SKD_NULLPTR
 };
 
@@ -1880,8 +2073,9 @@ static void skd_air_run(void* udata, SKDLLVMBCGen* gen, const SKDIRFunction* ent
 
 #define SKD_AIR_SCRATCH(o, V, H, M, S) \
 	V(o, args, SKDAIRArg, 8) V(o, globals, SKDUint64, 16) V(o, samplers, SKDUint64, 16) \
-	V(o, samples, SKDUint8, 16) V(o, struct_infos, SKDAIRInfo, 8) H(o, struct_info_ids) \
-	H(o, memory_types)
+	V(o, samples, SKDUint8, 16) V(o, struct_infos, SKDAIRInfo, 8) V(o, queries, SKDIRQuery, 64) \
+	V(o, query_slots, SKDUint64, 4) \
+	H(o, struct_info_ids) H(o, memory_types)
 
 static void skd_air_execute(void* udata) {
 	SKDAIR* const air = (SKDAIR*)udata;

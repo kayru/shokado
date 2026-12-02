@@ -1,0 +1,47 @@
+// Opaque traces in a module without an any_hit function. The traces of bounces are never live
+// together, so they share one ray query. Occluded stops at the first front face it finds and assumes only triangles.
+
+import std;
+
+struct Shadowed {
+	[[scene(0)]]    world: scene,
+	[[constant(1)]] sun:   f32x3,
+	[[location(0)]] at:    f32x3,
+}
+
+struct Lit {
+	[[color(0)]] light: f32,
+}
+
+[[stage(.Fragment)]]
+fn lit(fs: Shadowed) -> Lit {
+	let hit = std::trace(fs.world, std::r32 { fs.at, fs.sun, 0.001, 1000.0 });
+	thread if hit.found {
+		return { 0.0 };
+	}
+	return { 1.0 };
+}
+
+[[stage(.Fragment)]]
+fn occluded(fs: Shadowed) -> Lit {
+	let ray = std::r32 { fs.at, fs.sun, 0.001, 1000.0 };
+	let hit = std::trace(fs.world, ray, 0xff, std::RAY_FIRST_HIT | std::RAY_CULL_BACK | std::RAY_SKIP_BOXES);
+	return { hit.found ? 0.0 : 1.0 };
+}
+
+struct Paths {
+	[[scene(0)]]   world: scene,
+	[[storage(0)]] out:   [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(8)]]
+fn bounces(cs: Paths) with (t: std::Dispatch) {
+	let origin = f32x3 { t.thread.id.x as f32, 0.0, 0.0 };
+	let first = std::trace(cs.world, std::r32 { origin, f32x3 { 0.0, 0.0, 1.0 }, 0.0, 100.0 });
+	let total = first.t;
+	for let i: u32 = 0; i < 4 && first.found; i += 1 {
+		total += std::trace(cs.world, std::r32 { origin, f32x3 { 0.0, 1.0, 0.0 }, total, 100.0 }).t;
+	}
+	let last = std::trace(cs.world, std::r32 { origin, f32x3 { 1.0, 0.0, 0.0 }, 0.0, total });
+	cs.out[t.thread.id.x] = last.found ? total : 0.0;
+}

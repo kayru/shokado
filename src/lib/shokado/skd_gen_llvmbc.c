@@ -664,8 +664,12 @@ static SKDUint32 skd_llvmbc_lower_kind(SKDLLVMBCGen* gen, const SKDType* type) {
 		return skd_slice_length(type->parts) == 0
 			? skd_llvmbc_void(gen)
 			: skd_llvmbc_lower_struct(gen, type, false);
-	} else if (skd_type_is_handle(type) && gen->target->lower_resource) {
+	} else if ((skd_type_is_handle(type) || type->kind == SKD_TYPE_KIND_RAYQUERY)
+	        && gen->target->lower_resource)
+	{
 		return gen->target->lower_resource(gen->udata, type);
+	} else if (type->kind == SKD_TYPE_KIND_RAYQUERY) {
+		return skd_llvmbc_int(gen, 32);
 	} else if (skd_type_is_handle(type)) {
 		const SKDUint32 lanes = skd_type_is_sampled(type) ? 4 : 2;
 		return skd_llvmbc_vector(gen, lanes, skd_llvmbc_int(gen, 32));
@@ -1284,8 +1288,8 @@ static SKDUint64 skd_llvmbc_extended(SKDLLVMBCGen* gen, const SKDIRInst* inst, c
 	return low;
 }
 
-static SKDUint64 skd_llvmbc_select(SKDLLVMBCGen* gen, SKDUint32 type, SKDUint64 condition,
-                                   SKDUint64 yes, SKDUint64 no)
+SKDUint64 skd_llvmbc_select(SKDLLVMBCGen* gen, SKDUint32 type, SKDUint64 condition, SKDUint64 yes,
+                            SKDUint64 no)
 {
 	const SKDUint64 count = skd_llvmbc_count_parts(gen, type);
 	const SKDLength mark = skd_vec_length(gen->scratch);
@@ -1620,6 +1624,16 @@ SKDUint64 skd_llvmbc_store(SKDLLVMBCGen* gen, SKDUint64 pointer, SKDUint64 value
 	return SKD_LLVMBC_NOTHING;
 }
 
+// An instruction of the entry block, written before the body.
+static SKDUint64 skd_llvmbc_push_local(SKDLLVMBCGen* gen, SKDUint32 code, SKDUint32 type,
+                                       const SKDLLVMBCOperand* operands, SKDLength count)
+{
+	SKDLLVMBCRecord record = { code, type, 0, 0 };
+	skd_llvmbc_copy_operands(gen, &record, operands, count);
+	skd_vec_push(gen->base.ctx, gen->locals, record);
+	return SKD_LLVMBC_REF(SKD_LLVMBC_REF_LOCAL, skd_vec_length(gen->locals) - 1);
+}
+
 SKDUint64 skd_llvmbc_alloca(SKDLLVMBCGen* gen, SKDUint32 allocated, SKDUint32 align) {
 	const SKDUint32 count = skd_llvmbc_int(gen, 32);
 	const SKDUint64 one = skd_llvmbc_i32(gen, 1);
@@ -1628,10 +1642,8 @@ SKDUint64 skd_llvmbc_alloca(SKDLLVMBCGen* gen, SKDUint32 allocated, SKDUint32 al
 		skd_llvmbc_operand(one, 0, SKD_LLVMBC_ABSOLUTE),
 		skd_llvmbc_literal(1u << 6 | (skd_llvmbc_log(align) + 1))
 	};
-	SKDLLVMBCRecord record = { SKD_LLVMBC_ALLOCA, skd_llvmbc_pointer(gen, allocated, 0), 0, 0 };
-	skd_llvmbc_copy_operands(gen, &record, list, 4);
-	skd_vec_push(gen->base.ctx, gen->locals, record);
-	return SKD_LLVMBC_REF(SKD_LLVMBC_REF_LOCAL, skd_vec_length(gen->locals) - 1);
+	const SKDUint32 pointer = skd_llvmbc_pointer(gen, allocated, 0);
+	return skd_llvmbc_push_local(gen, SKD_LLVMBC_ALLOCA, pointer, list, 4);
 }
 
 SKDUint64 skd_llvmbc_local(SKDLLVMBCGen* gen, const SKDType* target) {
@@ -1787,7 +1799,10 @@ static SKDUint64 skd_llvmbc_workgroup_size(SKDLLVMBCGen* gen, const SKDType* typ
 	return skd_llvmbc_constant_aggregate(gen, skd_llvmbc_lower(gen, type), values);
 }
 
-static SKDUint64 skd_llvmbc_call(SKDLLVMBCGen* gen, SKDUint64 callee, SKDLLVMBCValues args) {
+// Fills incoming with the operands of a call.
+static const SKDLLVMBCFunction* skd_llvmbc_call_operands(SKDLLVMBCGen* gen, SKDUint64 callee,
+                                                         SKDLLVMBCValues args)
+{
 	const SKDLLVMBCFunction* const fn = &gen->functions[SKD_LLVMBC_INDEX(callee)];
 	const SKDLLVMBCOperand operands[4] = {
 		skd_llvmbc_literal(0), skd_llvmbc_literal(1u << 15),
@@ -1798,6 +1813,11 @@ static SKDUint64 skd_llvmbc_call(SKDLLVMBCGen* gen, SKDUint64 callee, SKDLLVMBCV
 	for skd_slice_each(const SKDUint64, elem, args) {
 		skd_vec_push(gen->base.ctx, gen->incoming, skd_llvmbc_relative(*elem));
 	}
+	return fn;
+}
+
+static SKDUint64 skd_llvmbc_call(SKDLLVMBCGen* gen, SKDUint64 callee, SKDLLVMBCValues args) {
+	const SKDLLVMBCFunction* const fn = skd_llvmbc_call_operands(gen, callee, args);
 	const SKDLength count = skd_vec_length(gen->incoming);
 	return skd_llvmbc_inst(gen, SKD_LLVMBC_CALL, fn->result, gen->incoming, count);
 }
@@ -2540,8 +2560,8 @@ static SKDBool skd_llvmbc_function_equal(const void* udata, SKDUint32 index, con
 	return skd_string_equal(name, lookup->text);
 }
 
-SKDUint64 skd_llvmbc_intrinsic(SKDLLVMBCGen* gen, SKDString name, SKDUint32 result,
-                               SKDLLVMBCValues args, SKDUint32 attributes)
+static SKDUint64 skd_llvmbc_declare(SKDLLVMBCGen* gen, SKDString name, SKDUint32 result,
+                                    SKDLLVMBCValues args, SKDUint32 attributes)
 {
 	const SKDUint64 key = skd_hash_string(SKD_HASH_SEED, name);
 	const SKDLLVMBCLookup lookup = { gen, SKD_NULLPTR, SKD_NULLPTR, name, 0, 0, 0, false };
@@ -2563,7 +2583,23 @@ SKDUint64 skd_llvmbc_intrinsic(SKDLLVMBCGen* gen, SKDString name, SKDUint32 resu
 		skd_vec_push(gen->base.ctx, gen->functions, fn);
 		skd_table_insert(gen->base.ctx, function_ids, key, found);
 	}
-	return skd_llvmbc_call(gen, SKD_LLVMBC_REF(SKD_LLVMBC_REF_FUNCTION, found), args);
+	return SKD_LLVMBC_REF(SKD_LLVMBC_REF_FUNCTION, found);
+}
+
+SKDUint64 skd_llvmbc_intrinsic(SKDLLVMBCGen* gen, SKDString name, SKDUint32 result,
+                               SKDLLVMBCValues args, SKDUint32 attributes)
+{
+	return skd_llvmbc_call(gen, skd_llvmbc_declare(gen, name, result, args, attributes), args);
+}
+
+// The call goes with the allocas at the start of the function, so its arguments must be constants.
+SKDUint64 skd_llvmbc_entry_intrinsic(SKDLLVMBCGen* gen, SKDString name, SKDUint32 result,
+                                     SKDLLVMBCValues args, SKDUint32 attributes)
+{
+	const SKDUint64 callee = skd_llvmbc_declare(gen, name, result, args, attributes);
+	const SKDLLVMBCFunction* const fn = skd_llvmbc_call_operands(gen, callee, args);
+	return skd_llvmbc_push_local(gen, SKD_LLVMBC_CALL, fn->result, gen->incoming,
+		skd_vec_length(gen->incoming));
 }
 
 SKDUint64 skd_llvmbc_constant_int(SKDLLVMBCGen* gen, SKDUint32 bits, SKDUint64 value) {

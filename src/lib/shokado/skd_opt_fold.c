@@ -145,6 +145,34 @@ static void skd_opt_fold_load(SKDOptFold* fold, const SKDIRInst* inst, SKDIRValu
 	fold->constants[result].values = skd_agg(SKDLanes){ data, skd_const_count(type) };
 }
 
+// A query that skips triangles or makes them opaque has only boxes as candidates, and one that skips
+// boxes has only triangles.
+static void skd_opt_fold_candidate(SKDOptFold* fold, const SKDIRInst* inst, SKDIRValue result) {
+	const SKDIRInst* const query = skd_ir_value_def(fold->pass.function, skd_ir_index(inst, 0));
+	SKDUint64 literal;
+	const SKDConst committed = skd_opt_fold_operand(fold, inst, 1, &literal);
+	if (skd_slice_length(committed.values) != 1 || *skd_slice_data(committed.values) != 0 || !query
+	 || skd_ir_opcode(query) != SKD_IR_RAYQUERY)
+	{
+		return;
+	}
+	const SKDConst flags = skd_opt_fold_operand(fold, query, 1, &literal);
+	if (skd_slice_length(flags.values) != 1) {
+		return;
+	}
+	const SKDUint64 bits = *skd_slice_data(flags.values);
+	SKDUint32 kind = 0;
+	if (bits & (SKD_IR_RAY_SKIP_TRIANGLES | SKD_IR_RAY_OPAQUE)) {
+		kind = SKD_IR_CANDIDATE_BOX;
+	} else if (bits & SKD_IR_RAY_SKIP_BOXES) {
+		kind = SKD_IR_CANDIDATE_TRIANGLE;
+	}
+
+	if (kind != 0) {
+		skd_ir_pass_replace(&fold->pass, result, skd_ir_literal_of(skd_opt_fold_type(fold, result), kind));
+	}
+}
+
 static void skd_opt_fold_value(SKDOptFold* fold, SKDIRInst* inst) {
 	const SKDIROpcode opcode = skd_ir_opcode(inst);
 	const SKDIRValue result = skd_ir_result(inst);
@@ -157,6 +185,7 @@ static void skd_opt_fold_value(SKDOptFold* fold, SKDIRInst* inst) {
 	case SKD_IR_EXTRACT: skd_opt_fold_extract(fold, inst, result); break;
 	case SKD_IR_LAND: case SKD_IR_LOR: skd_opt_fold_logic(fold, inst, result); break;
 	case SKD_IR_LOAD: skd_opt_fold_load(fold, inst, result); break;
+	case SKD_IR_RQTYPE: skd_opt_fold_candidate(fold, inst, result); return;
 	default: skd_opt_fold_eval(fold, inst); break;
 	}
 	const SKDConst* const constant = skd_opt_fold_constant(fold, result);

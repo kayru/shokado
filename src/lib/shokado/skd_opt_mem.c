@@ -226,7 +226,7 @@ static void skd_opt_memory_block(SKDOptMemory* memory, SKDIRBlock* block) {
 					memory->nodes.values[memory->touched[j]].stored = SKD_NULLPTR;
 				}
 			} else if (effect & SKD_IR_PASS_EFFECT_IMPURE && opcode != SKD_IR_IMGSTORE
-			        && opcode != SKD_IR_BR)
+			        && opcode != SKD_IR_BR && !skd_ir_is_ray_query(opcode))
 			{
 				skd_opt_memory_nest(memory, inst);
 			}

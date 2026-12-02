@@ -1,0 +1,40 @@
+// Traces whose triangle candidates go through the module's any_hit function.
+
+import std;
+
+struct Scene {
+	[[constant(0)]] size:   u32x2,
+	[[image(0)]]    output: [image; 2]f32,
+	[[scene(0)]]    world:  scene,
+}
+
+[[any_hit]]
+fn cutout(hit: std::h32) -> b32 {
+	return hit.primitive % 2 == 0 || hit.barycentrics.x < 0.5;
+}
+
+[[stage(.Compute), workgroup_size(8, 8)]]
+fn cast(cs: Scene) with (t: std::Dispatch) {
+	let at = t.thread.id.xy;
+	if at.x >= cs.size.x || at.y >= cs.size.y {
+		return;
+	}
+	let uv = (f32x2 { at.x as f32, at.y as f32 } + 0.5) / f32x2 { cs.size.x as f32, cs.size.y as f32 };
+	let ray = std::r32 { f32x3 { uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0 }, f32x3 { 0.0, 0.0, 1.0 }, 0.0, 1e9 };
+	let hit = std::trace(cs.world, ray);
+	let color = f32x4 { uv.x * 0.25, uv.y * 0.25, 0.0, 1.0 };
+	if hit.found {
+		let b = hit.barycentrics;
+		color = f32x4 { 1.0 - b.x - b.y, b.x, b.y, 1.0 };
+	}
+	cs.output[...at] = color;
+}
+
+[[stage(.Compute), workgroup_size(8, 8)]]
+fn shadow(cs: Scene) with (t: std::Dispatch) {
+	let at = t.thread.id.xy;
+	let ray = std::r16 { f16x3 { at.x as f16, at.y as f16, 0.0 }, f16x3 { 0.0, 1.0, 0.0 }, 0.001, 100.0 };
+	let hit = std::trace(cs.world, ray, 0x1);
+	let lit = hit.found ? 0.0 : 1.0;
+	cs.output[...at] = f32x4 { lit, hit.t, hit.object_to_world[3].x, hit.instance_id as f32 };
+}

@@ -1,0 +1,40 @@
+// Alpha-tested traces: the arguments after the flags of a trace reach the any_hit function.
+
+import std;
+
+struct Scene {
+	[[constant(0)]] size:   u32x2,
+	[[image(0)]]    output: [image; 2]f32,
+	[[scene(0)]]    world:  scene,
+	[[storage(0)]]  uvs:    [array; _]f32x2,
+	[[texture(0)]]  alpha:  [sampled; 2]f32,
+}
+
+[[any_hit]]
+fn cutout(hit: std::h32, uvs: &storage [array; _]f32x2, alpha: [sampled; 2]f32, cutoff: f32) -> b32 {
+	let corner = hit.primitive * 3;
+	let b = hit.barycentrics;
+	let uv = uvs[corner] * (1.0 - b.x - b.y) + uvs[corner + 1] * b.x + uvs[corner + 2] * b.y;
+	return alpha.sample(uv, std::Level { 0.0 }).w >= cutoff;
+}
+
+[[stage(.Compute), workgroup_size(8, 8)]]
+fn leaves(cs: Scene) with (t: std::Dispatch) {
+	let at = t.thread.id.xy;
+	if at.x >= cs.size.x || at.y >= cs.size.y {
+		return;
+	}
+	let uv = (f32x2 { at.x as f32, at.y as f32 } + 0.5) / f32x2 { cs.size.x as f32, cs.size.y as f32 };
+	let ray = std::r32 { f32x3 { uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0 }, f32x3 { 0.0, 0.0, 1.0 }, 0.0, 1e9 };
+	let hit = std::trace(cs.world, ray, 0xff, std::RAY_SKIP_BOXES, &cs.uvs, cs.alpha, 0.5);
+	let shade = std::trace(cs.world, ray, 0xff, std::RAY_FIRST_HIT, &cs.uvs, cs.alpha, 0.25);
+	cs.output[...at] = f32x4 { hit.t, hit.found ? 1.0 : 0.0, shade.found ? 1.0 : 0.0, 1.0 };
+}
+
+[[stage(.Compute), workgroup_size(8, 8)]]
+fn opaque(cs: Scene) with (t: std::Dispatch) {
+	let at = t.thread.id.xy;
+	let ray = std::r32 { f32x3 { at.x as f32, at.y as f32, 0.0 }, f32x3 { 0.0, 0.0, 1.0 }, 0.0, 1e9 };
+	let hit = std::trace(cs.world, ray, 0xff, std::RAY_OPAQUE, &cs.uvs, cs.alpha, 0.5);
+	cs.output[...at] = f32x4 { hit.t, 0.0, 0.0, 1.0 };
+}
