@@ -41,12 +41,16 @@ SKDIREvalResult skd_ir_eval_opcode(const SKDIREval* eval, SKDIROpcode opcode, co
                                    const SKDConst* operands, SKDLength count, SKDUint64* out,
                                    SKDString* reason);
 SKDIREvalResult skd_ir_eval(const SKDIREval* eval, const SKDIRInst* inst, const SKDConst* operands,
-                            SKDUint64* out, SKDString* reason);
+                            SKDUint64* out, SKDConst* view, SKDString* reason);
 SKDConst skd_ir_eval_operand(const SKDIRModule* module, const SKDIRFunction* function,
                              const SKDConst* constants, const SKDIRInst* inst, SKDLength index,
                              SKDUint64* storage);
-SKDBool skd_ir_eval_value(SKDContext* ctx, const SKDIREval* eval, SKDConst* constants,
-                          const SKDIRInst* inst, const SKDAllocator* allocator);
+SKDIREvalResult skd_ir_eval_value(SKDContext* ctx, const SKDIREval* eval, SKDConst* constants,
+                                  const SKDIRInst* inst, const SKDAllocator* allocator,
+                                  SKDString* reason);
+SKDIROperand skd_ir_eval_literal(const SKDIREval* eval, const SKDType* type, SKDUint64 lane);
+SKDBool skd_ir_eval_fold(const SKDIRModule* module, const SKDIRFunction* function,
+                         const SKDIRInst* inst, SKDIROperand* folded);
 
 SKD_EXTERN_C_END
 

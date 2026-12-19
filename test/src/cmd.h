@@ -7,17 +7,9 @@
 
 #define SUITE_MODULES 8
 
-typedef struct Suite           Suite;
-typedef struct SuiteDiagnostic SuiteDiagnostic;
-typedef struct SuiteModules    SuiteModules;
-typedef struct Cmd             Cmd;
-
-struct SuiteDiagnostic {
-	SKDDiagnosticKind kind;
-	SKDString         file;
-	SKDUint32         line;
-	SKDString         message;
-};
+typedef struct Suite        Suite;
+typedef struct SuiteModules SuiteModules;
+typedef struct Cmd          Cmd;
 
 struct SuiteModules {
 	SKDIRModule modules[SUITE_MODULES];
@@ -27,17 +19,18 @@ struct SuiteModules {
 };
 
 struct Suite {
-	Host                    host;
-	SKDStream*              out;
-	SKDArena                arena;
-	SKDString               std_path;
-	SKDString               std_source;
-	SKDIRModule             std;
-	SKDStatus               std_status;
-	SKDBool                 std_tried;
-	SKDVec(SuiteDiagnostic) diagnostics;
-	SKDLength               passed;
-	SKDLength               failed;
+	Host                  host;
+	SKDStream*            out;
+	SKDArena              arena;
+	SKDString             std_path;
+	SKDString             std_source;
+	SKDIRModule           std;
+	SKDStatus             std_status;
+	SKDBool               std_tried;
+	SKDVec(SKDDiagnostic) diagnostics;
+	SKDLength             passed;
+	SKDLength             failed;
+	SKDUint64             started; // nanoseconds on the host clock when the test began
 };
 
 struct Cmd {
@@ -51,13 +44,15 @@ void suite_begin(Suite* suite);
 void suite_end(Suite* suite, SKDString name, SKDBool ok);
 void suite_clear_diagnostics(Suite* suite);
 SKDBool suite_reported(const Suite* suite, SKDString needle);
-SKDStatus suite_discard(SKDStream* stream, SKDOffset offset, const void* data, SKDUint64 length);
+SKDIRFunction* suite_function(SKDIRFunctions functions, SKDString name, SKDUint32* id);
 
 void suite_modules_init(SuiteModules* modules, SKDContext* ctx);
 void suite_modules_fini(SuiteModules* modules);
 const SKDIRModule* suite_std(Suite* suite);
 SKDStatus suite_build(Suite* suite, SuiteModules* modules, SKDString path, SKDIRModule** module);
 SKDStatus suite_load(Suite* suite, SuiteModules* modules, SKDString path);
+SKDStatus suite_sema(SKDString path, SKDString source, SKDIRModules imports, SKDIRModule* module,
+                     SKDContext* ctx);
 SKDStatus suite_write_image(Suite* suite, const SKDIRModule* module, SKDString* bytes);
 SKDStatus suite_gen(Suite* suite, const SKDIRModule* module, SKDString target,
                     const SKDGenOptions* options, SKDStream* stream);

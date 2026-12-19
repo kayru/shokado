@@ -4,8 +4,8 @@
 import std;
 
 struct Surface {
-	[[location(0), interpolate(.Centroid)]] uv:    f32x2,
-	[[location(1)]]                         shade: f32,
+	[[location(0), interpolate(.Smooth, .Centroid)]] uv:    f32x2,
+	[[location(1)]]                                  shade: f32,
 }
 
 struct Pixel {

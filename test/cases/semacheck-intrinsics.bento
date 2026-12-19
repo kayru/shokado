@@ -14,7 +14,7 @@ enum Tone { Warm, Cool, Dark }
 struct Pair { a: f32, b: f32 }
 
 fn apply(cb: fn() -> u32) -> u32 { return cb(); }
-fn barely() -> u32 { return bare(); } // error: 'bare' isn't defined by any imported module
+fn barely() -> u32 { return bare(); }
 
 fn generic[T: Any](x: T) -> u32 {
 	const n = std::size_of![T]();

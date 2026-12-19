@@ -1,6 +1,7 @@
 // Compile-time calls of const fns from another module, generic or not, and of the const fns called
 // by them in a third module.
 
+import std;
 import chain;
 import consts;
 const SIXTEEN = chain::quadrupled(4);

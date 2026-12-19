@@ -18,6 +18,8 @@ const fn fib(n: u32) -> u32 {
 	return a;
 }
 
+const SCALES = [array; 4]u32 { 1, 2, 3, 4 };
+
 struct Out {
 	[[storage(0)]] out: [array; _]f32,
 }
@@ -33,6 +35,14 @@ fn run(cs: Out) {
 	}
 	const if fib(Lighting.Passes as u32) > 1 {
 		sum += 16.0;
+	}
+	const for let k: u32 = 0; k < Lighting.Passes as u32; k += 1 {
+		const if SCALES[k] > 2 {
+			sum += 64.0;
+		}
+	}
+	const if SCALES[Lighting.Passes as u32 - 1] > 2 {
+		sum += 128.0;
 	}
 	cs.out[0] = sum;
 }

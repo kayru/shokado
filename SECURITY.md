@@ -4,7 +4,7 @@ No Bento source and no Shokado IR image can crash Shokado or Bento, hang them, o
 
 ## Supported versions
 
-Only the current source is supported, built with the default limits in `skd_config.h` and `bto_config.h`, run with the default options, and on a thread with at least 1 MiB of stack.
+Only the current source is supported, built with the default limits in `skd_config.h` and `bto_config.h`, run with the default options, and on a thread with at least 2 MiB of stack.
 
 ## Reporting a vulnerability
 

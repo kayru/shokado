@@ -41,8 +41,15 @@ struct SKDOptStats {
 	SKDLength bits;    // operations bypassed and operands zeroed for bits nothing reads
 };
 
+typedef struct SKDOptOptions SKDOptOptions;
+
+struct SKDOptOptions {
+	SKDOptFlags flags;
+};
+
+SKD_API SKDOptOptions skd_opt_default_options(void);
 SKD_API SKDString skd_opt_name(SKDUint32 pass);
-SKD_API SKDStatus skd_opt(SKDIRModule* module, SKDOptFlags flags, SKDOptStats* stats,
+SKD_API SKDStatus skd_opt(const SKDOptOptions* options, SKDIRModule* module, SKDOptStats* stats,
                           SKDContext* ctx);
 
 SKD_EXTERN_C_END

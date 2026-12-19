@@ -7,24 +7,34 @@
 #include "skd_ir.h"
 #include "skd_opt_pass.h"
 
-typedef struct SKDOptSROA SKDOptSROA;
+typedef struct SKDOptSROA      SKDOptSROA;
+typedef struct SKDOptSROAShape SKDOptSROAShape;
 
-struct SKDOptSROA {
-	SKDIRPass                         pass;
-	SKDLength*                        first;   // one past where the leaves of each value start, 0 for none yet, backed by SKDIRPass::scratch
-	SKDLength*                        at;      // index just after the instruction defining each value, backed by SKDIRPass::scratch
-	SKDIRBlock**                      in;      // block of the instruction defining each value, backed by SKDIRPass::scratch
-	SKDVec(SKDIROperand)              leaves;  // backed by a scratch arena of the context
-	SKDMap(const SKDType*, SKDLength) counts;  // leaves of each type, backed by a scratch arena of the context
-	SKDSet(const SKDType*)            indexed; // types indexed at run time, backed by a scratch arena of the context
-	SKDVec(const SKDType*)            kinds;   // leaf types of one aggregate, backed by a scratch arena of the context
-	SKDVec(SKDIRInst*)                phis;    // split PHIs given operands last, backed by a scratch arena of the context
-	SKDLength                         size;    // instructions in the function
-	SKDLength                         cost;    // instructions splitting would add
-	SKDLength                         split;
+struct SKDOptSROAShape {
+	SKDLength count;
+	SKDLength kinds;
+	SKDLength offsets;
 };
 
-static SKDLength skd_opt_sroa_count(SKDOptSROA* sroa, const SKDType* type);
+struct SKDOptSROA {
+	SKDIRPass                               pass;
+	SKDLength*                              first;   // one past where the leaves of each value start, 0 for none yet, backed by SKDIRPass::scratch
+	SKDIRSite*                              sites;
+	SKDVec(SKDIROperand)                    leaves;  // backed by a scratch arena of the context
+	SKDMap(const SKDType*, SKDOptSROAShape) shapes;  // of each type, backed by a scratch arena of the context
+	SKDSet(const SKDType*)                  indexed; // types indexed at run time, backed by a scratch arena of the context
+	SKDVec(const SKDType*)                  kinds;   // leaf types of the shapes, backed by a scratch arena of the context
+	SKDVec(SKDLength)                       offsets; // member offsets of the shapes, backed by a scratch arena of the context
+	SKDVec(SKDIRInst*)                      phis;    // split PHIs given operands last, backed by a scratch arena of the context
+	SKDLength                               cost;    // instructions splitting would add
+	SKDLength                               split;
+};
+
+static SKDOptSROAShape skd_opt_sroa_shape(SKDOptSROA* sroa, const SKDType* type);
+
+static SKDLength skd_opt_sroa_count(SKDOptSROA* sroa, const SKDType* type) {
+	return skd_opt_sroa_shape(sroa, type).count;
+}
 
 static void skd_opt_sroa_assign_leaves(SKDOptSROA* sroa, SKDIRValue value, SKDLength start) {
 	sroa->first[value] = start + 1;
@@ -33,54 +43,64 @@ static void skd_opt_sroa_assign_leaves(SKDOptSROA* sroa, SKDIRValue value, SKDLe
 
 static SKDLength skd_opt_sroa_width(SKDOptSROA* sroa, const SKDType* type) {
 	const SKDLength width = skd_opt_sroa_count(sroa, type);
-	if (width != 0 || type->kind == SKD_TYPE_KIND_REFERENCE || skd_type_is_handle(type)) {
+	if (width != 0 || type->kind == SKD_TYPE_KIND_REF || skd_type_is_handle(type)) {
 		return width;
 	}
 	return 1;
 }
 
-// Count the leaves of a type. Structs, and arrays with no value of their type indexed at run time,
 // are split into leaves. Types that stay whole count 0.
-static SKDLength skd_opt_sroa_count(SKDOptSROA* sroa, const SKDType* type) {
-	const SKDBool sequence = type->kind == SKD_TYPE_KIND_ARRAY || type->kind == SKD_TYPE_KIND_TABLE;
+static SKDOptSROAShape skd_opt_sroa_shape(SKDOptSROA* sroa, const SKDType* type) {
+	SKDContext* const ctx = sroa->pass.ctx;
+	const SKDBool sequence = skd_type_is_sequence(type);
+	const SKDLength n_members = skd_type_length(type);
+	SKDOptSROAShape shape = { 0, 0, 0 };
 	SKDUint32 found = 0;
-	SKDLength count = 0;
 	if (skd_type_is_generic(type)) {
-		return 0;
-	} else if (skd_map_find(skd_pointer, &sroa->counts, type, &found)) {
-		return sroa->counts.values[found];
-	} else if (sequence && skd_set_find(skd_pointer, &sroa->indexed, type, &found)) {
+		return shape;
+	} else if (skd_map_find(skd_pointer, &sroa->shapes, type, &found)) {
+		return sroa->shapes.values[found];
+	} else if (sequence && (skd_type_size(type) > SKD_VALUE_LIMIT
+	                     || skd_set_find(skd_pointer, &sroa->indexed, type, &found)))
+	{
 		goto cleanup;
 	} else if (!sequence && type->kind != SKD_TYPE_KIND_STRUCT) {
 		goto cleanup;
 	}
-	for (SKDLength n = skd_type_length(type), i = 0; i < n; i++) {
+	for (SKDLength i = 0; i < n_members; i++) {
 		const SKDLength width = skd_opt_sroa_width(sroa, skd_type_member(type, i));
-		count += width;
-		if (width == 0 || count > SKD_OPT_SROA_LEAVES) {
-			count = 0;
+		shape.count += width;
+		if (width == 0 || shape.count > SKD_OPT_SROA_LEAVES) {
+			shape.count = 0;
 			goto cleanup;
 		}
 	}
+	shape.kinds = skd_vec_length(sroa->kinds);
+	shape.offsets = skd_vec_length(sroa->offsets);
+	for (SKDLength offset = 0, i = 0; i < n_members; i++) {
+		const SKDType* const member = skd_type_member(type, i);
+		const SKDOptSROAShape inner = skd_opt_sroa_shape(sroa, member);
+		skd_vec_push(ctx, sroa->offsets, offset);
+		offset += skd_opt_sroa_width(sroa, member);
+		for (SKDLength k = 0; k < inner.count; k++) {
+			const SKDType* const kind = sroa->kinds[inner.kinds + k];
+			skd_vec_push(ctx, sroa->kinds, kind);
+		}
+		if (inner.count == 0) {
+			skd_vec_push(ctx, sroa->kinds, member);
+		}
+	}
 cleanup:
-	skd_map_insert(sroa->pass.ctx, skd_pointer, &sroa->counts, type, count);
-	return count;
+	skd_map_insert(ctx, skd_pointer, &sroa->shapes, type, shape);
+	return shape;
 }
 
 static SKDLength skd_opt_sroa_offset(SKDOptSROA* sroa, const SKDType* type, SKDLength member) {
-	SKDLength offset = 0;
-	for (SKDLength i = 0; i < member; i++) {
-		offset += skd_opt_sroa_width(sroa, skd_type_member(type, i));
-	}
-	return offset;
-}
-
-static const SKDType* skd_opt_sroa_type(const SKDOptSROA* sroa, SKDIRValue value) {
-	return skd_slice_addr(sroa->pass.function->values, value)->type;
+	return sroa->offsets[skd_opt_sroa_shape(sroa, type).offsets + member];
 }
 
 static SKDBool skd_opt_sroa_is_split(SKDOptSROA* sroa, SKDIRValue value) {
-	return skd_opt_sroa_count(sroa, skd_opt_sroa_type(sroa, value)) != 0;
+	return skd_opt_sroa_count(sroa, skd_ir_value_type(sroa->pass.function, value)) != 0;
 }
 
 static SKDBool skd_opt_sroa_is_member(SKDOptSROA* sroa, const SKDIRInst* inst) {
@@ -88,17 +108,6 @@ static SKDBool skd_opt_sroa_is_member(SKDOptSROA* sroa, const SKDIRInst* inst) {
 		return false;
 	}
 	return skd_opt_sroa_is_split(sroa, skd_ir_index(inst, 0));
-}
-
-static void skd_opt_sroa_collect_kinds(SKDOptSROA* sroa, const SKDType* type) {
-	for (SKDLength n = skd_type_length(type), i = 0; i < n; i++) {
-		const SKDType* const member = skd_type_member(type, i);
-		if (skd_opt_sroa_count(sroa, member) != 0) {
-			skd_opt_sroa_collect_kinds(sroa, member);
-		} else {
-			skd_vec_push(sroa->pass.ctx, sroa->kinds, member);
-		}
-	}
 }
 
 // v = op(...) -> v = op(...); x = extract v, $0; y = extract v, $1; ...
@@ -124,8 +133,10 @@ static SKDLength skd_opt_sroa_leaves(SKDOptSROA* sroa, SKDIRValue value) {
 	if (sroa->first[value] != 0) {
 		return sroa->first[value] - 1;
 	}
-	const SKDType* const type = skd_opt_sroa_type(sroa, value);
-	skd_opt_sroa_extract(sroa, sroa->in[value], sroa->at[value], value, type);
+	const SKDType* const type = skd_ir_value_type(sroa->pass.function, value);
+	const SKDIRSite site = sroa->sites[value];
+	const SKDLength at = skd_ir_value_def(sroa->pass.function, value) ? site.index + 1 : 0;
+	skd_opt_sroa_extract(sroa, site.block, at, value, type);
 	skd_opt_sroa_assign_leaves(sroa, value, start);
 	return start;
 }
@@ -182,7 +193,7 @@ static void skd_opt_sroa_insert(SKDOptSROA* sroa, const SKDIRInst* inst, const S
 // v = extract a, $k -> v is the leaf of member k, or the leaves of member k when it splits too
 static void skd_opt_sroa_forward_member(SKDOptSROA* sroa, const SKDIRInst* inst) {
 	const SKDIRValue result = skd_ir_result(inst);
-	const SKDType* const type = skd_opt_sroa_type(sroa, skd_ir_index(inst, 0));
+	const SKDType* const type = skd_ir_value_type(sroa->pass.function, skd_ir_index(inst, 0));
 	const SKDUint32 member = skd_ir_index(inst, 1);
 	const SKDLength offset = skd_opt_sroa_offset(sroa, type, member);
 	const SKDLength n_leaves = skd_opt_sroa_count(sroa, skd_type_member(type, member));
@@ -204,24 +215,25 @@ static void skd_opt_sroa_split_phi(SKDOptSROA* sroa, SKDIRBlock* block, SKDLengt
 	const SKDBool phi = opcode == SKD_IR_PHI;
 	const SKDIRValues operands = skd_ir_operands(inst);
 	const SKDUint32 n_operands = (SKDUint32)skd_slice_length(operands);
-	SKDIROperand picks[SKD_IR_LIMIT] = { SKD_IR_NONE };
+	SKDIROperand* const picks =
+		SKD_ALLOC_ARRAY(ctx, &sroa->pass.stack.arena->allocator, SKDIROperand, n_operands, true);
+	const SKDOptSROAShape shape = skd_opt_sroa_shape(sroa, type);
 	SKDLength a = 0;
 	SKDLength b = 0;
-	skd_vec_clear(sroa->kinds);
-	skd_opt_sroa_collect_kinds(sroa, type);
 	if (!phi) {
 		picks[0] = skd_ir_operand(inst, 0);
 		a = skd_opt_sroa_leaves(sroa, skd_slice_load(operands, 1));
 		b = skd_opt_sroa_leaves(sroa, skd_slice_load(operands, 2));
 	}
 	const SKDLength start = skd_vec_length(sroa->leaves);
-	for skd_vec_enumerate(i, sroa->kinds) {
+	for (SKDLength i = 0; i < shape.count; i++) {
+		const SKDType* const kind = sroa->kinds[shape.kinds + i];
 		if (!phi) {
 			picks[1] = sroa->leaves[a + i];
 			picks[2] = sroa->leaves[b + i];
 		}
 		const SKDIRValue leaf =
-			skd_ir_edit_insert(&sroa->pass.editor, block, at, opcode, sroa->kinds[i], picks, n_operands);
+			skd_ir_edit_insert(&sroa->pass.editor, block, at, opcode, kind, picks, n_operands);
 		sroa->pass.changed++;
 		skd_vec_push(ctx, sroa->leaves, skd_ir_value(leaf));
 	}
@@ -234,7 +246,7 @@ static void skd_opt_sroa_split_phi(SKDOptSROA* sroa, SKDIRBlock* block, SKDLengt
 static const SKDType* skd_opt_sroa_result(const SKDOptSROA* sroa, const SKDIRInst* inst) {
 	const SKDIRValue result = skd_ir_result(inst);
 	const SKDUint32 n_results = skd_ir_pass_results(&sroa->pass, inst);
-	return n_results == 1 ? skd_opt_sroa_type(sroa, result) : SKD_NULLPTR;
+	return n_results == 1 ? skd_ir_value_type(sroa->pass.function, result) : SKD_NULLPTR;
 }
 
 static void skd_opt_sroa_block(SKDOptSROA* sroa, SKDIRBlock* block) {
@@ -261,31 +273,17 @@ static void skd_opt_sroa_block(SKDOptSROA* sroa, SKDIRBlock* block) {
 	}
 }
 
-static void skd_opt_sroa_place(SKDOptSROA* sroa, SKDIRBlock* block) {
+static SKDBool skd_opt_sroa_place(void* udata, SKDIRInst* inst) {
+	SKDOptSROA* const sroa = (SKDOptSROA*)udata;
 	const SKDIRFunction* const fn = sroa->pass.function;
-	for (; block; block = skd_ir_next(fn, block)) {
-		for skd_slice_enumerate(at, block->insts) {
-			const SKDIRInst* const inst = skd_slice_addr(block->insts, at)->inst;
-			const SKDIROpcode opcode = skd_ir_opcode(inst);
-			const SKDIRValues operands = skd_ir_operands(inst);
-			const SKDIRValue result = skd_ir_result(inst);
-			const SKDUint32 n_results = skd_ir_pass_results(&sroa->pass, inst);
-			sroa->size++;
-			for (SKDUint32 j = 0; j < n_results; j++) {
-				sroa->in[result + j] = block;
-				sroa->at[result + j] = at + 1;
-			}
-			if ((opcode == SKD_IR_EXTRACT && !skd_ir_is_constant(fn, inst, 1))
-			 || (opcode == SKD_IR_INSERT && !skd_ir_is_constant(fn, inst, 2)))
-			{
-				const SKDType* const indexed = skd_opt_sroa_type(sroa, *skd_slice_data(operands));
-				skd_set_insert(sroa->pass.ctx, skd_pointer, &sroa->indexed, indexed);
-			}
-			for (SKDUint32 m = skd_ir_opcode_blocks(opcode), j = 0; j < m; j++) {
-				skd_opt_sroa_place(sroa, skd_ir_block(fn, inst, j));
-			}
-		}
+	const SKDIROpcode opcode = skd_ir_opcode(inst);
+	if ((opcode == SKD_IR_EXTRACT && !skd_ir_is_constant(fn, inst, 1))
+	 || (opcode == SKD_IR_INSERT && !skd_ir_is_constant(fn, inst, 2)))
+	{
+		const SKDType* const indexed = skd_ir_value_type(fn, skd_ir_index(inst, 0));
+		skd_set_insert(sroa->pass.ctx, skd_pointer, &sroa->indexed, indexed);
 	}
+	return true;
 }
 
 static SKDBool skd_opt_sroa_measure(void* udata, SKDIRInst* inst) {
@@ -310,21 +308,20 @@ static void skd_opt_sroa_function(SKDIRPass* pass) {
 	const SKDAllocator* const allocator = &pass->scratch->allocator;
 	skd_vec_clear(sroa->leaves);
 	skd_vec_clear(sroa->phis);
-	skd_map_clear(&sroa->counts);
+	skd_map_clear(&sroa->shapes);
 	skd_set_clear(&sroa->indexed);
-	sroa->size = sroa->cost = 0;
+	skd_vec_clear(sroa->kinds);
+	skd_vec_clear(sroa->offsets);
+	sroa->cost = 0;
 	sroa->first = SKD_ALLOC_ARRAY(ctx, allocator, SKDLength, pass->values, true);
-	sroa->at = SKD_ALLOC_ARRAY(ctx, allocator, SKDLength, pass->values, true);
-	sroa->in = SKD_ALLOC_ARRAY(ctx, allocator, SKDIRBlock*, pass->values, true);
+	sroa->sites = skd_ir_pass_sites(pass);
+	skd_ir_visit(fn, skd_ir_body(fn), skd_opt_sroa_place, sroa);
 	for skd_slice_each(const SKDIRValue, elem, fn->args) {
-		sroa->in[*elem] = skd_ir_body(fn);
-	}
-	skd_opt_sroa_place(sroa, skd_ir_body(fn));
-	for skd_slice_each(const SKDIRValue, elem, fn->args) {
-		sroa->cost += 2 * skd_opt_sroa_count(sroa, skd_opt_sroa_type(sroa, *elem));
+		sroa->cost += 2 * skd_opt_sroa_count(sroa, skd_ir_value_type(fn, *elem));
 	}
 	skd_ir_visit(fn, skd_ir_body(fn), skd_opt_sroa_measure, sroa);
-	if (sroa->cost == 0 || sroa->cost > sroa->size * SKD_OPT_SROA_GROWTH + SKD_OPT_SROA_LEAVES) {
+	const SKDLength size = skd_ir_summary(pass->module, fn, ctx)->insts;
+	if (sroa->cost == 0 || sroa->cost > size * SKD_OPT_SROA_GROWTH + SKD_OPT_SROA_LEAVES) {
 		return;
 	}
 	skd_opt_sroa_block(sroa, skd_ir_body(fn));
@@ -334,7 +331,7 @@ static void skd_opt_sroa_function(SKDIRPass* pass) {
 		const SKDIRValues operands = skd_ir_operands(*phi);
 		const SKDIRValue result = skd_ir_result(*phi);
 		const SKDLength first = sroa->first[result] - 1;
-		const SKDLength n_leaves = skd_opt_sroa_count(sroa, skd_opt_sroa_type(sroa, result));
+		const SKDLength n_leaves = skd_opt_sroa_count(sroa, skd_ir_value_type(fn, result));
 		for skd_slice_enumerate(j, operands) {
 			if (skd_ir_is_none(skd_ir_operand(*phi, j))) {
 				continue;
@@ -353,16 +350,18 @@ void skd_opt_sroa(SKDIRModule* module, SKDLength* split, SKDContext* ctx) {
 	skd_memory_fill(&sroa, 0, sizeof sroa);
 	skd_ir_pass_init(&sroa.pass, module, ctx);
 	sroa.leaves = skd_acquire_scratch_vec(sroa.pass.ctx, SKDIROperand, 256);
-	skd_acquire_scratch_map(sroa.pass.ctx, &sroa.counts, 16);
+	skd_acquire_scratch_map(sroa.pass.ctx, &sroa.shapes, 16);
 	skd_acquire_scratch_set(sroa.pass.ctx, &sroa.indexed, 16);
 	sroa.kinds = skd_acquire_scratch_vec(sroa.pass.ctx, const SKDType*, 16);
+	sroa.offsets = skd_acquire_scratch_vec(sroa.pass.ctx, SKDLength, 16);
 	sroa.phis = skd_acquire_scratch_vec(sroa.pass.ctx, SKDIRInst*, 16);
 	skd_ir_pass_run(&sroa.pass, skd_opt_sroa_function);
 	*split += sroa.split;
 	skd_release_scratch_vec(ctx, sroa.phis);
+	skd_release_scratch_vec(ctx, sroa.offsets);
 	skd_release_scratch_vec(ctx, sroa.kinds);
 	skd_release_scratch_set(ctx, &sroa.indexed);
-	skd_release_scratch_map(ctx, &sroa.counts);
+	skd_release_scratch_map(ctx, &sroa.shapes);
 	skd_release_scratch_vec(ctx, sroa.leaves);
 	skd_ir_pass_fini(&sroa.pass);
 }

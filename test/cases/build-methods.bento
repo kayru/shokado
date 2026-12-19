@@ -1,5 +1,5 @@
 // Methods with self passed by reference and by value, generic or not, called on locals, buffer
-// elements, whole buffers, and values built in place.
+// elements, whole buffers, values built in place, and an empty struct.
 
 import std;
 
@@ -34,6 +34,13 @@ fn at(self: &storage [array; _]f32, i: u32) -> f32 {
 	return self[i];
 }
 
+struct Unit {}
+
+[[inline(false)]]
+fn zero(self: Unit) -> f32 {
+	return 0.0;
+}
+
 [[stage(.Compute), workgroup_size(64)]]
 fn methods(cs: Data) with (t: std::Dispatch) {
 	let i = t.thread.id.x;
@@ -44,5 +51,6 @@ fn methods(cs: Data) with (t: std::Dispatch) {
 	cs.results[i] = cs.values[i];
 	cs.results[i].scale(3.0);
 	let w = f32x2 { v, cs.results[i] }.sum();
-	cs.results[i] = w + cs.values.at(i);
+	let unit: Unit;
+	cs.results[i] = w + cs.values.at(i) + unit.zero();
 }

@@ -12,7 +12,7 @@ static const SKDString RHI_NAMES[RHI_API_COUNT] = {
 };
 
 RHIApi rhi_find(SKDString name) {
-	return (RHIApi)skd_string_search(RHI_NAMES, RHI_API_COUNT, name);
+	return (RHIApi)skd_string_search(RHI_NAMES, RHI_API_COUNT, sizeof(SKDString), name);
 }
 
 SKDBool rhi_available(RHIApi api) {

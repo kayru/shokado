@@ -173,12 +173,12 @@ export struct Fragment {
 [[opcode(116)]] export fn find_msb[T: UnsignedLike](x: T) -> T;
 [[opcode(117)]] export fn bit_count[T: IntegralLike](x: T) -> T;
 [[opcode(118)]] export fn bitfield_reverse[T: IntegralLike](x: T) -> T;
-[[opcode(178)]] export fn bitfield_insert[T: Integral](base: T, insert: T, offset: T, count: T) -> T;
-[[opcode(178)]] export fn bitfield_insert[T: Integral](base: [vector; const N]T, insert: [vector; N]T, offset: T, count: T) -> [vector; N]T;
-[[opcode(179)]] export fn bitfield_extract[T: Signed](x: T, offset: T, count: T) -> T;
-[[opcode(179)]] export fn bitfield_extract[T: Signed](x: [vector; const N]T, offset: T, count: T) -> [vector; N]T;
-[[opcode(180)]] export fn bitfield_extract[T: Unsigned](x: T, offset: T, count: T) -> T;
-[[opcode(180)]] export fn bitfield_extract[T: Unsigned](x: [vector; const N]T, offset: T, count: T) -> [vector; N]T;
+[[opcode(178)]] export fn bitfield_insert[T: Integral](base: T, insert: T, offset: u32, count: u32) -> T;
+[[opcode(178)]] export fn bitfield_insert[T: Integral](base: [vector; const N]T, insert: [vector; N]T, offset: u32, count: u32) -> [vector; N]T;
+[[opcode(179)]] export fn bitfield_extract[T: Signed](x: T, offset: u32, count: u32) -> T;
+[[opcode(179)]] export fn bitfield_extract[T: Signed](x: [vector; const N]T, offset: u32, count: u32) -> [vector; N]T;
+[[opcode(180)]] export fn bitfield_extract[T: Unsigned](x: T, offset: u32, count: u32) -> T;
+[[opcode(180)]] export fn bitfield_extract[T: Unsigned](x: [vector; const N]T, offset: u32, count: u32) -> [vector; N]T;
 [[opcode(119)]] export fn leading_zeros[T: IntegralLike](x: T) -> T;
 [[opcode(120)]] export fn trailing_zeros[T: IntegralLike](x: T) -> T;
 [[opcode(177)]] export fn rotate[T: IntegralLike](x: T, by: T) -> T;

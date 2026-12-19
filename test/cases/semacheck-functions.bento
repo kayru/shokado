@@ -95,3 +95,12 @@ fn cast() -> f32 {
 	return compares(1.0, 2.0) // error: undeclared function 'compares'
 		as f37; // error: undeclared type 'f37'
 }
+
+fn gained(x: f32) -> f32; // error: function 'gained' has no body and no opcode
+const GAINED = gained;
+fn gained_const(const a: f32, x: f32) -> f32; // error: function 'gained_const' has no body and no opcode
+const GAINED_CONST = gained_const!(1.0, _);
+fn call_bodiless() {
+	GAINED(0);
+	GAINED_CONST(0);
+}

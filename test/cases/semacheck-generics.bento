@@ -13,7 +13,7 @@ fn nothing[T: Floating](x: T) {}
 [[opcode(1)]] fn zero[T: Floating]() -> T;
 [[opcode(69)]] fn twin[T: Any, T: Any](x: T) -> T; // error: 'T' is already declared in this scope
 [[opcode(69)]] fn either[T: Floating](x: T) -> T;
-[[opcode(69)]] fn either[T: Numeric](x: T) -> T;
+[[opcode(297)]] fn either[T: Numeric](x: T) -> T;
 
 fn bits[T: Numeric](a: T) -> T { return a & a; } // error: '&' cannot be used on 'T: Numeric' and 'T: Numeric' // note: 'Numeric' allows floating-point types // help: consider a bound of 'Integral'
 fn big[T: Numeric](a: T) -> T { let x: T = 200; return a + x; } // error: 200 does not fit in 'T: Numeric'
@@ -97,7 +97,7 @@ fn bounded(v: [vector; const N]f32) -> Pair![f32]!(N) requires N >= 2 && N <= 3 
 }
 
 fn built() {
-	let a = Grad { f32x2 { 1.0, 2.0 } }; // error: 'Grad!(n)' needs 2 fields but has 1
+	let a = Grad { f32x2 { 1.0, 2.0 } }; // error: 'Grad!(n)' has 2 fields, not 1
 	let b = Grad { f32x2 { 1.0, 2.0 }, f32x3 { 1.0, 2.0, 3.0 } }; // error: expected 'f32x2' but found 'f32x3'
 	let c = Plain!(2) { 1.0 }; // error: 'Plain' requires 0 arguments, not 1
 	let d = Grad!(2) { f32x2 { 1.0, 2.0 }, 3.0 }; // error: expected 'f32x2' but found a float literal

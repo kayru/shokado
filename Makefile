@@ -27,7 +27,7 @@ endif
 
 TARGET := $(shell $(COMPILER) -dumpmachine)
 WINDOWS := $(filter %-mingw32 %-windows-gnu %-windows-msvc,$(TARGET))
-DARWIN := $(findstring -apple-darwin,$(TARGET))
+APPLE := $(findstring -apple-darwin,$(TARGET))
 ifneq ($(WINDOWS),)
 EXE := .exe
 ifneq ($(OS),Windows_NT)
@@ -39,21 +39,31 @@ ifeq ($(RELEASE),1)
 BUILD := release
 OPTFLAGS := -O2 -DNDEBUG -U_FORTIFY_SOURCE -fno-ident
 OPTFLAGS += -fno-stack-protector -fcf-protection=none
-ifeq ($(WINDOWS)$(DARWIN),)
-OPTFLAGS += -fno-stack-clash-protection
+ifeq ($(WINDOWS),)
 OPTFLAGS += -fno-asynchronous-unwind-tables -fno-unwind-tables
 endif
 OPTFLAGS += -ffunction-sections -fdata-sections
-ifneq ($(DARWIN),)
+# Apple's ld and strip take their own flags, and clang has no stack clash protection there.
+ifneq ($(APPLE),)
 LINKFLAGS := -Wl,-dead_strip
-STRIPFLAGS :=
 else
 LINKFLAGS := -Wl,--gc-sections -Wl,--build-id=none
 STRIPFLAGS := -s -R .comment
 endif
+ifeq ($(WINDOWS)$(APPLE),)
+OPTFLAGS += -fno-stack-clash-protection
+endif
 else
 BUILD := debug
 OPTFLAGS := -O0 -g -DBENTO_DEBUG
+endif
+
+# Windows tools are linked with the 8 MiB stack Linux uses by default. The Windows default of 1 MiB
+# is less than the 2 MiB SECURITY.md asks for.
+ifneq ($(filter %-mingw32 %-windows-gnu,$(TARGET)),)
+LINKFLAGS += -Wl,--stack,8388608
+else ifneq ($(filter %-windows-msvc,$(TARGET)),)
+LINKFLAGS += -Wl,/STACK:8388608
 endif
 
 BUILDDIR := .build/$(BUILD)

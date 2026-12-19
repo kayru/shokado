@@ -266,9 +266,7 @@ static void literals_halfway(SKDUint64* seed, const LiteralsSemantics* sem, Lite
 }
 
 static SKDBool literals_check(Suite* suite, SKDString text, SKDLength* wrong) {
-	const SKDType types[2] = {
-		skd_type_scalar(SKD_SCALAR_KIND_FLOAT, 32), skd_type_scalar(SKD_SCALAR_KIND_FLOAT, 16)
-	};
+	const SKDType* const types[2] = { &SKD_TYPE_F32, &SKD_TYPE_F16 };
 	const SKDLength length = skd_string_length(text);
 	const SKDUint8 prefix = skd_string_at(text, 1);
 	SKDUint32 base = 10;
@@ -325,7 +323,7 @@ static SKDBool literals_check(Suite* suite, SKDString text, SKDLength* wrong) {
 	}
 	for (SKDLength i = 0; i < 2; i++) {
 		SKDUint64 bits = 0;
-		skd_const_parse(text, SKD_CONST_RADIX_ANY, &types[i], &bits);
+		skd_const_parse(text, SKD_CONST_RADIX_ANY, types[i], &bits);
 		have[i] = skd_f32_from_bits((SKDUint32)bits);
 		want[i] = literals_nearest(&num, &den, magnitude, &LITERALS_SEMANTICS[i], &overflow);
 	}
@@ -342,7 +340,6 @@ static SKDBool literals_check(Suite* suite, SKDString text, SKDLength* wrong) {
 }
 
 static SKDBool literals_test(Suite* suite) {
-	const SKDType f32 = skd_type_scalar(SKD_SCALAR_KIND_FLOAT, 32);
 	LiteralsText texts[3];
 	SKDUint64 seed = 7;
 	SKDLength wrong = 0;
@@ -353,7 +350,7 @@ static SKDBool literals_test(Suite* suite) {
 	for (SKDLength n = SKD_COUNTOF(LITERALS_MALFORMED), i = 0; i < n; i++) {
 		const SKDString text = LITERALS_MALFORMED[i];
 		SKDUint64 bits = 0;
-		const SKDBool real = skd_const_parse(text, SKD_CONST_RADIX_ANY, &f32, &bits);
+		const SKDBool real = skd_const_parse(text, SKD_CONST_RADIX_ANY, &SKD_TYPE_F32, &bits);
 		const SKDBool integer = skd_const_parse_integer(text, SKD_CONST_RADIX_ANY, &bits);
 		if (real || integer) {
 			ok = suite_fail(suite, "'{}' is malformed but parsed", text);

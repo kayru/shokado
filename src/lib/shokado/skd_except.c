@@ -10,7 +10,9 @@
 
 #if defined(SKD_ABI_MSVC)
 
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 
 #define SKD_EXCEPT_CODE 0xE0425430u

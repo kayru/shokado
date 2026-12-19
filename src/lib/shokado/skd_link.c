@@ -26,12 +26,10 @@ struct SKDLinkRequest {
 };
 
 struct SKDLinkJob {
-	SKDContext*               ctx;
-	SKDIRModule*              output;
-	const SKDIRModule* const* modules;
-	SKDLength                 count;
-	SKDEval*                  evaluator;
-	SKDStatus                 status;
+	SKDContext*  ctx;
+	SKDIRModule* output;
+	SKDIRModules modules;
+	SKDEval*     evaluator;
 };
 
 #define skd_link_error(linker, ...) \
@@ -69,6 +67,8 @@ static SKDBool skd_link_global_equal(const SKDIRGlobal* global, const SKDIRGloba
 		return false;
 	} else if (global->binding.number != want->binding.number) {
 		return false;
+	} else if (global->binding.flags != want->binding.flags) {
+		return false;
 	} else if (skd_slice_length(global->data) != skd_slice_length(data)) {
 		return false;
 	}
@@ -102,18 +102,23 @@ static SKDBool skd_link_find_function(SKDLinker* linker, SKDIRSymbolKind kind, S
 	return false;
 }
 
-static SKDBool skd_link_find_global(SKDLinker* linker, const SKDIRGlobal* want, SKDUint32* id) {
-	const SKDIRSymbolKind kind = SKD_IR_SYMBOL_GLOBAL;
-	const SKDString name = want->symbol.name;
-	SKDLength cursor = SKD_TABLE_START;
-	SKDUint32 found = 0;
-	while (skd_ir_find_symbol(linker->output, linker->ctx, name, kind, &cursor, &found)) {
-		if (skd_link_global_equal(skd_slice_load(linker->output->globals, found), want)) {
-			*id = found;
-			return true;
-		}
-	}
-	return false;
+static SKDUint64 skd_link_global_hash(const SKDIRGlobal* global) {
+	SKDUint64 hash = skd_hash_string(SKD_HASH_SEED, global->symbol.name);
+	hash = skd_hash_u64(hash, skd_hash_key(global->symbol.type));
+	hash = skd_hash_u32(hash, global->storage);
+	hash = skd_hash_u32(hash, global->binding.kind);
+	hash = skd_hash_u32(hash, global->binding.number);
+	hash = skd_hash_u32(hash, global->binding.flags);
+	const SKDLength bytes = sizeof(SKDUint64) * skd_slice_length(global->data);
+	return skd_hash_bytes(hash, skd_slice_data(global->data), bytes);
+}
+
+static SKDBool skd_link_global_match(const void* udata, SKDUint32 id, const void* key) {
+	const SKDLinker* const linker = (const SKDLinker*)udata;
+	const SKDIRGlobal* const global = skd_slice_load(linker->output->globals, id);
+	const SKDIRGlobal* const want = (const SKDIRGlobal*)key;
+	return skd_string_equal(global->symbol.name, want->symbol.name)
+	    && skd_link_global_equal(global, want);
 }
 
 static SKDString skd_link_owner(SKDString name) {
@@ -133,7 +138,7 @@ static SKDBool skd_link_undefined_equal(const void* udata, SKDUint32 value, cons
 static void skd_link_check_types(SKDLinker* linker) {
 	const SKDType* const different = linker->types.different;
 	if (different != linker->different) {
-		const SKDString name = different->as.structure.name;
+		const SKDString name = skd_type_nominal_name(different);
 		linker->different = different;
 		skd_link_error(linker, "'{}' is defined differently by two modules", name);
 	}
@@ -209,17 +214,12 @@ static void skd_link_files(SKDLinker* linker, SKDLinkSource* source) {
 		}
 		skd_vec_push(ctx, source->file_ids, id);
 	}
-	SKDIRFiles* const output = &linker->output->files;
+	const SKDLength n_files = skd_vec_length(linker->storage);
 	const SKDLength length = skd_vec_length(linker->files.keys);
-	SKDIRFile* data = skd_slice_data(*output);
-	SKDLength n_files = skd_slice_length(*output);
-	if (length > linker->file_capacity) {
-		linker->file_capacity = SKD_MAX(length, linker->file_capacity * 2);
-		data = SKD_ALLOC_ARRAY(ctx, allocator, SKDIRFile, linker->file_capacity, false);
-		n_files = 0;
-	}
-	skd_memory_copy(data + n_files, linker->files.keys + n_files, sizeof *data * (length - n_files));
-	*output = skd_agg(SKDIRFiles){ data, length };
+	skd_vec_resize(ctx, linker->storage, length);
+	skd_memory_copy(linker->storage + n_files, linker->files.keys + n_files,
+		sizeof *linker->storage * (length - n_files));
+	linker->output->files = skd_agg(SKDIRFiles){ linker->storage, length };
 }
 
 static SKDUint32 skd_link_global(SKDLinker* linker, const SKDLinkSource* source,
@@ -232,7 +232,12 @@ static SKDUint32 skd_link_global(SKDLinker* linker, const SKDLinkSource* source,
 	symbol->name = skd_link_name(linker->ctx, scratch, source, from->symbol.name);
 	symbol->type = skd_link_type(linker, source, from->symbol.type);
 	symbol->file = skd_link_file(source, from->symbol.file);
-	if (from->storage != SKD_IR_STORAGE_WORKGROUP && skd_link_find_global(linker, &want, &found)) {
+	const SKDUint64 hash = from->storage != SKD_IR_STORAGE_WORKGROUP
+		? skd_link_global_hash(&want)
+		: 0;
+	if (from->storage != SKD_IR_STORAGE_WORKGROUP
+	 && skd_table_find(&linker->globals, hash, skd_link_global_match, linker, &want, &found))
+	{
 		SKDIRSymbol* const other = &skd_slice_load(linker->output->globals, found)->symbol;
 		other->linkage = SKD_MAX(symbol->linkage, other->linkage);
 		other->file = other->file == SKD_IR_FILE_NONE ? symbol->file : other->file;
@@ -240,6 +245,9 @@ static SKDUint32 skd_link_global(SKDLinker* linker, const SKDLinkSource* source,
 		SKDIRGlobal* const global =
 			skd_ir_global_add(linker->builder, &want, symbol->name, symbol->type);
 		skd_slice_clone(linker->ctx, &global->data, &linker->output->arena.allocator, from->data);
+		if (from->storage != SKD_IR_STORAGE_WORKGROUP) {
+			skd_table_insert(linker->ctx, &linker->globals, hash, found);
+		}
 	}
 	skd_release_scratch(linker->ctx, scratch);
 	return found;
@@ -432,8 +440,7 @@ static void skd_link_bodies(SKDLinker* linker, SKDIRSymbolKind kind, SKDLinkSour
 	const SKDUint32* const ids = source->ids[kind];
 	SKDIRCopy copy = skd_ir_copy_make(linker->ctx, source->module, linker->output, &linker->types);
 	copy.prefix = source->prefix;
-	copy.remap = skd_link_id;
-	copy.udata = source;
+	copy.remap = skd_agg(SKDIRRemap){ skd_link_id, source };
 	for (SKDLength n = skd_slice_length(functions), i = first; i < n; i++) {
 		const SKDIRFunction* const fn = skd_slice_load(functions, i);
 		if (fn->symbol.linkage == SKD_IR_LINKAGE_IMPORT || ids[i] == SKD_LINK_NONE) {
@@ -467,13 +474,14 @@ static void skd_link_add_module(SKDLinker* linker, const SKDIRModule* module) {
 	skd_link_bodies(linker, generic, source, module->templates, n_templates);
 }
 
-static void skd_link_add_execute(void* udata) {
+static void skd_link_add_execute(SKDStack* stack, void* udata) {
+	(void)stack;
 	const SKDLinkAdd* const add = (const SKDLinkAdd*)udata;
 	skd_link_add_module(add->linker, add->module);
 }
 
 void skd_linker_init(SKDLinker* linker, SKDIRBuilder* builder, const SKDAllocator* allocator,
-                     SKDEval* evaluator, SKDIRLocate locate, const void* udata)
+                     SKDEval* evaluator)
 {
 	SKDContext* const ctx = builder->ctx;
 	skd_memory_fill(linker, 0, sizeof *linker);
@@ -484,11 +492,13 @@ void skd_linker_init(SKDLinker* linker, SKDIRBuilder* builder, const SKDAllocato
 	skd_type_cloner_init(&linker->types, ctx, &builder->module->types);
 	skd_vec_new(ctx, linker->sources, allocator, 8);
 	skd_table_init(&linker->sources_by_module, allocator, skd_acquire_seed(ctx));
+	skd_table_init(&linker->globals, allocator, skd_acquire_seed(ctx));
 	skd_set_new(ctx, &linker->given, allocator, skd_acquire_seed(ctx), 8);
 	skd_table_init(&linker->undefined, allocator, skd_acquire_seed(ctx));
 	skd_set_new(ctx, &linker->imports, allocator, skd_acquire_seed(ctx), 4);
 	skd_set_new(ctx, &linker->files, allocator, skd_acquire_seed(ctx), 4);
-	skd_ir_instancer_init(&linker->instancer, builder, allocator, evaluator, locate, udata);
+	skd_vec_new(ctx, linker->storage, &builder->module->arena.allocator, 4);
+	skd_ir_instancer_init(&linker->instancer, builder, allocator, evaluator);
 }
 
 void skd_linker_fini(SKDLinker* linker) {
@@ -497,6 +507,7 @@ void skd_linker_fini(SKDLinker* linker) {
 	skd_set_delete(&linker->imports);
 	skd_table_fini(&linker->undefined);
 	skd_set_delete(&linker->given);
+	skd_table_fini(&linker->globals);
 	skd_table_fini(&linker->sources_by_module);
 	for skd_vec_each(SKDLinkSource, source, linker->sources) {
 		skd_vec_delete(source->file_ids);
@@ -515,9 +526,9 @@ SKDStatus skd_linker_add(SKDLinker* linker, const SKDIRModule* module) {
 	return skd_profile_end(linker->ctx, status == SKD_STATUS_OK ? linker->status : status);
 }
 
-static void skd_link_instantiate_execute(void* udata) {
+static void skd_link_instantiate_execute(SKDStack* stack, void* udata) {
 	SKDLinker* const linker = (SKDLinker*)udata;
-	if (!skd_ir_instancer_instantiate(&linker->instancer)) {
+	if (!skd_ir_instancer_instantiate(&linker->instancer, stack)) {
 		linker->status = SKD_STATUS_LINK;
 	}
 }
@@ -528,7 +539,7 @@ SKDStatus skd_linker_instantiate(SKDLinker* linker) {
 	return skd_profile_end(linker->ctx, status == SKD_STATUS_OK ? linker->status : status);
 }
 
-static void skd_link_request_execute(void* udata) {
+static void skd_link_request_execute(SKDStack* stack, void* udata) {
 	SKDLinkRequest* const request = (SKDLinkRequest*)udata;
 	SKDLinker* const linker = request->linker;
 	const SKDLinkSource* const source = skd_link_find_source(linker, request->module);
@@ -538,7 +549,8 @@ static void skd_link_request_execute(void* udata) {
 	const SKDUint32 generic = source->ids[SKD_IR_SYMBOL_TEMPLATE][request->generic];
 	const SKDType* const type = skd_link_type(linker, source, request->type);
 	SKDIRInstancer* const instancer = &linker->instancer;
-	request->done = skd_ir_instancer_request(instancer, generic, type, request->at, request->id);
+	request->done =
+		skd_ir_instancer_request(instancer, stack, generic, type, request->at, request->id);
 }
 
 SKDStatus skd_linker_instance(SKDLinker* linker, const SKDIRModule* module, SKDUint32 generic,
@@ -586,55 +598,69 @@ static void skd_link_finish(SKDLinker* linker) {
 	}
 }
 
+SKDLinkOptions skd_link_default_options(void) {
+	SKDLinkOptions options;
+	skd_memory_fill(&options, 0, sizeof options);
+	options.eval = skd_eval_default_options();
+	return options;
+}
+
 static void skd_link_name_output(const SKDLinkJob* job) {
-	const SKDString name = job->modules[0]->name;
-	for (SKDLength n = job->count, i = 1; i < n; i++) {
-		if (!skd_string_equal(job->modules[i]->name, name)) {
+	const SKDLength count = skd_slice_length(job->modules);
+	if (count == 0) {
+		return;
+	}
+	const SKDString name = skd_slice_load(job->modules, 0)->name;
+	for (SKDLength i = 1; i < count; i++) {
+		if (!skd_string_equal(skd_slice_load(job->modules, i)->name, name)) {
 			return;
 		}
 	}
 	skd_slice_clone(job->ctx, &job->output->name, &job->output->arena.allocator, name);
 }
 
-static void skd_link_execute(void* udata) {
+static void skd_link_execute(SKDStack* stack, void* udata) {
 	SKDLinkJob* const job = (SKDLinkJob*)udata;
 	SKDContext* const ctx = job->ctx;
-	SKDArena* const scratch = skd_acquire_scratch(ctx);
-	const SKDAllocator* const allocator = &scratch->allocator;
+	const SKDAllocator* const allocator = &stack->arena->allocator;
 	SKDIRBuilder builder;
 	SKDLinker linker;
 	skd_link_name_output(job);
 	skd_ir_builder_init(&builder, job->output, ctx);
 	skd_eval_acquire(job->evaluator);
-	skd_linker_init(&linker, &builder, allocator, job->evaluator, skd_link_locate, SKD_NULLPTR);
-	for (SKDLength n = job->count, i = 0; i < n; i++) {
-		skd_link_add_module(&linker, job->modules[i]);
+	skd_linker_init(&linker, &builder, allocator, job->evaluator);
+	for skd_slice_each(const SKDIRModule* const, elem, job->modules) {
+		skd_link_add_module(&linker, *elem);
 	}
 	skd_link_finish(&linker);
-	job->status = linker.status;
-	if (job->status != SKD_STATUS_OK) {
-		goto cleanup;
+	SKDStatus status = linker.status;
+	if (status == SKD_STATUS_OK) {
+		status = skd_linker_instantiate(&linker);
 	}
-	job->status = skd_linker_instantiate(&linker);
-	if (job->status != SKD_STATUS_OK) {
-		goto cleanup;
+	if (status == SKD_STATUS_OK) {
+		status = skd_ir_builder_finish(&builder);
 	}
-	job->status = skd_ir_builder_finish(&builder);
-cleanup:
 	skd_linker_fini(&linker);
 	skd_ir_builder_fini(&builder);
 	skd_eval_release(job->evaluator);
-	skd_release_scratch(ctx, scratch);
+	if (status != SKD_STATUS_OK) {
+		skd_raise(ctx, status);
+	}
 }
 
-SKDStatus skd_link(SKDIRModule* output, const SKDIRModule* const* modules, SKDLength count,
-                   const SKDEvalOptions* options, SKDContext* ctx)
-{
+SKDStatus skd_link(const SKDLinkOptions* options, SKDIRModule* output, SKDContext* ctx) {
+	const SKDLinkOptions defaults = skd_link_default_options();
+	const SKDLinkOptions* const active = options ? options : &defaults;
 	SKDEval evaluator;
-	SKDLinkJob job = { ctx, output, modules, count, &evaluator, SKD_STATUS_OK };
-	skd_eval_init(&evaluator, options, skd_link_locate, SKD_NULLPTR, ctx);
+	SKDEvalOptions eval = active->eval;
+	if (!eval.vm.locate.fn || eval.vm.locate.fn == skd_diagnostic_locate_none) {
+		eval.vm.locate = skd_agg(SKDIRLocate){ skd_link_locate, SKD_NULLPTR };
+	}
+	skd_ir_module_init(output, ctx);
+	SKDLinkJob job = { ctx, output, active->modules, &evaluator };
+	skd_eval_init(&eval, &evaluator, ctx);
 	skd_profile_begin(ctx, SKD_STRING("link"));
 	const SKDStatus status = skd_context_execute(ctx, skd_link_execute, &job);
 	skd_eval_fini(&evaluator);
-	return skd_profile_end(ctx, status == SKD_STATUS_OK ? job.status : status);
+	return skd_profile_end(ctx, status);
 }

@@ -117,6 +117,7 @@ fn hunt(v: [vector; const N]f32) -> f32 {
 	return s;
 }
 
+[[math(.NoNaNs)]]
 fn scan(xs: [array; 4]f32) -> f32 {
 	let s = 0.0;
 	for let k: u32 = 0; k < 3; k += 1 {

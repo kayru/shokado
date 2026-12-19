@@ -32,7 +32,7 @@ typedef enum SKDFileMode SKDFileMode;
 
 struct SKDFilesystem {
 	SKDStatus (*open)(void* udata, SKDString path, SKDFileMode mode, SKDFile** file);
-	void      (*close)(void* udata, SKDFile* file);
+	SKDStatus (*close)(void* udata, SKDFile* file);
 	SKDBool   (*query)(void* udata, SKDFile* file, SKDUint64* length);
 	SKDStatus (*read)(void* udata, SKDFile* file, SKDOffset offset, void* data, SKDUint64 length,
 	                  SKDUint64* transferred);
@@ -88,7 +88,7 @@ SKD_API void skd_free(const SKDAllocator* allocator, void* data, SKDLength size,
 
 SKD_API SKDStatus skd_file_open(const SKDFilesystem* filesystem, SKDString path, SKDFileMode mode,
                                 SKDFile** file);
-SKD_API void skd_file_close(const SKDFilesystem* filesystem, SKDFile* file);
+SKD_API SKDStatus skd_file_close(const SKDFilesystem* filesystem, SKDFile* file);
 SKD_API SKDBool skd_file_query(const SKDFilesystem* filesystem, SKDFile* file, SKDUint64* length);
 SKD_API SKDStatus skd_file_read(const SKDFilesystem* filesystem, SKDFile* file, SKDOffset offset,
                                 void* data, SKDUint64 length, SKDUint64* transferred);

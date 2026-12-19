@@ -48,7 +48,7 @@ struct SKDGLSLFrame {
 
 struct SKDGLSL {
 	SKDGenerator                 base;
-	SKDArena*                    text;       // generated prefixes and names, in a scratch arena of the context
+	SKDArena*                    text;       // generated prefixes and names, on the stack of the execute
 	SKDVec(SKDGLSLIndex)         indexes;    // backed by a scratch arena of the context
 	SKDVec(SKDString)            fn_names;   // name of each function once called, backed by a scratch arena of the context
 	SKDVec(SKDUint32)            worklist;   // functions in the order they are written, backed by a scratch arena of the context
@@ -56,13 +56,16 @@ struct SKDGLSL {
 	SKDUint32*                   stamps;     // one per value of the function being written, backed by a scratch arena of the context
 	SKDLength*                   places;     // one per value of the function being written, backed by a scratch arena of the context
 	SKDBool*                     constants;  // constant constructs among the values of the function being written, same arena
+	SKDBitset                    invariant;
 	SKDUint32                    stamp;
 	SKDTable                     keyed;      // backed by a scratch arena of the context
 	SKDMap(SKDString, SKDUint64) prefixes;   // first suffix not yet known to be used, backed by a scratch arena of the context
 	SKDMap(SKDString, SKDUint64) words;      // the lists each word is in, backed by a scratch arena of the context
 	SKDUint64                    affixes[2]; // the lengths of the prefix words and of the suffix words
 	SKDBool                      int64;
-	SKDUint64                    extensions;
+	SKDBool                      immediates;
+	SKDUint64                    extensions[(SKD_GEN_EXT_COUNT + 63) / 64];
+	SKDIRBindCounts              counts;
 	SKDVec(SKDUint8)             uses;       // per global, 1 read, 2 written, 4 declared, 8 atomic, 32 queried, backed by a scratch arena of the context
 	SKDVec(SKDUint8)             samples;
 	SKDBufferStream              buffers[4]; // backed by a scratch arena of the context
@@ -106,7 +109,8 @@ static const SKDString SKD_GLSL_BUILTIN_FUNCTIONS = SKD_STRING_INIT(
 	"unpackFloat#* unpackInt#* unpackUint#*");
 
 static const SKDString SKD_GLSL_GENERATED = SKD_STRING_INIT(
-	"r# r#_* in_# out_# storage_# constant_# image_# sampled_# Storage_# Constant_#");
+	"r# r#_* in_# out_# storage_# constant_# image_# sampled_# immediate_# Storage_# Constant_# "
+	"Immediates");
 
 static const SKDString SKD_GLSL_SWIZZLE = SKD_STRING_INIT("xyzw");
 
@@ -120,9 +124,23 @@ static const SKDString SKD_GLSL_DEPTHS[] = {
 #include "tab/ir_depth.inl"
 };
 
-static const SKDString SKD_GLSL_INTERPOLATIONS[] = {
-#define SKD(name, text, glsl, ...) SKD_STRING_INIT(glsl),
+typedef struct SKDGLSLInterpolation SKDGLSLInterpolation;
+
+struct SKDGLSLInterpolation {
+	SKDString       qualifier;
+	SKDGenExtension extension;
+};
+
+static const SKDGLSLInterpolation SKD_GLSL_INTERPOLATIONS[] = {
+#define SKD(name, text, glsl, spirv, air, sampled, extension, ...) \
+	{ SKD_STRING_INIT(glsl), SKD_GEN_EXT_##extension },
 #include "tab/ir_interpolate.inl"
+};
+
+static const SKDGLSLInterpolation SKD_GLSL_SAMPLINGS[] = {
+#define SKD(name, text, glsl, spirv, air, extension) \
+	{ SKD_STRING_INIT(glsl), SKD_GEN_EXT_##extension },
+#include "tab/ir_sampling.inl"
 };
 
 static const struct {
@@ -149,12 +167,10 @@ static const struct {
 	SKDOperator     op;
 	SKDString       name;
 	SKDGenExtension extension;
-	SKDBool         math;
 } SKD_GLSL_OPCODES[] = {
 #define SKD(name, text, commutes, effect, results, least, most, types, kinds, op, bools, sints, \
-            uints, floats, spirv, std450, glsl, llvm, literal, dxil, air, extension, ...) \
-	{ SKD_OPERATOR_##op, SKD_STRING_INIT(glsl), SKD_GEN_EXT_##extension, \
-	  SKD_IR_VERIFY_##kinds == SKD_IR_VERIFY_FLOAT },
+            uints, floats, spirv, std450, glsl, llvm, fixed, dxil, air, extension, ...) \
+	{ SKD_OPERATOR_##op, SKD_STRING_INIT(glsl), SKD_GEN_EXT_##extension },
 #include "tab/ir_opcode.inl"
 };
 
@@ -172,7 +188,11 @@ static void skd_glsl_block(SKDGLSL* glsl, SKDStream* stream, const SKDGLSLFrame*
 #define skd_glsl_fail(glsl, ...) skd_fail((glsl)->base.ctx, SKD_STATUS_GEN, __VA_ARGS__)
 
 static void skd_glsl_require(SKDGLSL* glsl, SKDGenExtension extension, SKDBool needed) {
-	glsl->extensions |= (SKDUint64)needed << extension;
+	glsl->extensions[extension / 64] |= (SKDUint64)needed << (extension % 64);
+}
+
+static SKDBool skd_glsl_has_ext(const SKDGLSL* glsl, SKDGenExtension extension) {
+	return (glsl->extensions[extension / 64] >> (extension % 64) & 1) != 0;
 }
 
 static SKDString skd_glsl_lane(SKDUint32 index) {
@@ -328,7 +348,7 @@ static void skd_glsl_insert_name(SKDGLSL* glsl, const void* key, SKDString name)
 static void skd_glsl_field(const SKDGLSL* glsl, SKDStream* stream, const SKDType* type,
                            SKDLength index)
 {
-	const SKDString name = type->as.structure.names[index];
+	const SKDString name = skd_type_name(type, index);
 	SKDLength end = skd_string_length(name);
 	for (; end > 0 && skd_char_is_digit(skd_slice_load(name, end - 1)); end--) {
 	}
@@ -340,23 +360,45 @@ static void skd_glsl_field(const SKDGLSL* glsl, SKDStream* stream, const SKDType
 	}
 }
 
-static const SKDString SKD_GLSL_FORMATS[] = {
-#define SKD(name, spirv_format, glsl_format) SKD_STRING_INIT(", " glsl_format),
-#include "tab/scalar_kind.inl"
-};
-
-static const SKDString SKD_GLSL_SCALARS[][2] = {
-#define SKD(name, text, kind, bits, ctype, glsl, vec, ...) \
-	{ SKD_STRING_INIT(glsl), SKD_STRING_INIT(vec) },
+static const struct {
+	SKDString       names[2];
+	SKDGenExtension subgroup;
+} SKD_GLSL_SCALARS[] = {
+#define SKD(name, text, kind, bits, ctype, glsl, vec, subgroup, ...) \
+	{ { SKD_STRING_INIT(glsl), SKD_STRING_INIT(vec) }, SKD_GEN_EXT_##subgroup },
 #include "tab/scalar.inl"
 };
+
+static void skd_glsl_require_scalar(SKDGLSL* glsl, SKDScalarType scalar) {
+	if (scalar.bits == 32) {
+		return;
+	}
+	const SKDGenOptions* const options = glsl->base.options;
+	glsl->int64 |= scalar.bits == 64;
+	if (options->es) {
+		skd_glsl_require(glsl, SKD_GEN_EXT_EXPLICIT_TYPES, true);
+	} else if (scalar.bits == 64 && options->gl_arb_gpu_shader_int64) {
+		skd_glsl_require(glsl, SKD_GEN_EXT_INT64, true);
+	} else if (scalar.bits == 16 && scalar.kind == SKD_SCALAR_KIND_FLOAT
+	        && options->gl_amd_gpu_shader_half_float)
+	{
+		skd_glsl_require(glsl, SKD_GEN_EXT_AMD_HALF_FLOAT, true);
+	} else if (scalar.bits == 16 && scalar.kind != SKD_SCALAR_KIND_FLOAT
+	        && options->gl_amd_gpu_shader_int16)
+	{
+		skd_glsl_require(glsl, SKD_GEN_EXT_AMD_INT16, true);
+	} else if (options->gl_nv_gpu_shader5) {
+		skd_glsl_require(glsl, SKD_GEN_EXT_NV_SHADER5, true);
+	} else {
+		skd_glsl_require(glsl, SKD_GEN_EXT_EXPLICIT_TYPES, true);
+	}
+}
 
 static void skd_glsl_scalar_name(SKDGLSL* glsl, SKDStream* stream, SKDScalarType scalar,
                                  SKDBool prefix)
 {
-	skd_glsl_require(glsl, SKD_GEN_EXT_EXPLICIT_TYPES, scalar.bits != 32);
-	glsl->int64 |= scalar.bits == 64;
-	skd_stream_print(stream, SKD_GLSL_SCALARS[skd_type_scalar_row(scalar)][prefix]);
+	skd_glsl_require_scalar(glsl, scalar);
+	skd_stream_print(stream, SKD_GLSL_SCALARS[skd_type_scalar_row(scalar)].names[prefix]);
 }
 
 static const SKDType* skd_glsl_elem(const SKDType* type, SKDLength* count) {
@@ -365,12 +407,10 @@ static const SKDType* skd_glsl_elem(const SKDType* type, SKDLength* count) {
 }
 
 static void skd_glsl_type(SKDGLSL* glsl, SKDStream* stream, const SKDType* type) {
-	const SKDType* base = type;
+	const SKDType* const base = skd_type_unarray(type);
 	SKDLength count = 0;
-	for (; skd_type_elem(base); base = skd_type_elem(base)) {
-	}
 	if (base->kind == SKD_TYPE_KIND_SCALAR) {
-		skd_glsl_scalar_name(glsl, stream, base->as.scalar, false);
+		skd_glsl_scalar_name(glsl, stream, skd_type_scalar_of(base), false);
 	} else if (base->kind == SKD_TYPE_KIND_VECTOR) {
 		skd_glsl_scalar_name(glsl, stream, skd_type_scalar_of(base), true);
 		skd_fmt(stream, "vec{}", skd_type_lanes(base));
@@ -383,7 +423,7 @@ static void skd_glsl_type(SKDGLSL* glsl, SKDStream* stream, const SKDType* type)
 		skd_glsl_type(glsl, stream, skd_type_underlying(base));
 	} else if (base->kind == SKD_TYPE_KIND_STRUCT) {
 		skd_stream_print(stream, *skd_glsl_lookup(glsl, base, SKD_STRING("")));
-	} else if (base->kind == SKD_TYPE_KIND_REFERENCE) {
+	} else if (base->kind == SKD_TYPE_KIND_REF) {
 		skd_glsl_type(glsl, stream, skd_type_nonref(base));
 	} else if (skd_type_is_handle(base)) {
 		skd_stream_print(stream, skd_type_is_sampled(base) ? SKD_STRING("uvec4") : SKD_STRING("uvec2"));
@@ -406,11 +446,13 @@ static void skd_glsl_opaque_type(SKDStream* stream, const SKDType* type, SKDBool
 		SKD_STRING_INIT(""), SKD_STRING_INIT("1D"), SKD_STRING_INIT("2D"), SKD_STRING_INIT("3D"),
 		SKD_STRING_INIT(""), SKD_STRING_INIT(""), SKD_STRING_INIT("Cube")
 	};
-	const SKDImageType image = type->as.image;
-	const SKDString dim = image.multisampled ? SKD_STRING("2DMS") : DIMS[image.dimensions];
-	const SKDString prefix = SKD_GLSL_SCALARS[skd_type_scalar_row(skd_type_texel(type))][1];
+	const SKDTypeImage* const image = skd_type_as_image(type);
+	const SKDString dim = skd_type_is_multisampled(image)
+		? SKD_STRING("2DMS")
+		: DIMS[image->dimensions];
+	const SKDString prefix = SKD_GLSL_SCALARS[skd_type_scalar_row(skd_type_texel(type))].names[1];
 	const SKDString kind = sampled ? SKD_STRING("sampler") : SKD_STRING("image");
-	const SKDString array = image.layered ? SKD_STRING("Array") : SKD_STRING("");
+	const SKDString array = skd_type_is_layered(image) ? SKD_STRING("Array") : SKD_STRING("");
 	const SKDString compares = shadow ? SKD_STRING("Shadow") : SKD_STRING("");
 	skd_fmt(stream, "{}{}{}{}{}", prefix, kind, dim, array, compares);
 }
@@ -428,20 +470,19 @@ static void skd_glsl_name_type(SKDGLSL* glsl, const SKDType* type) {
 	} else if (structure && skd_glsl_lookup(glsl, type, SKD_STRING(""))) {
 		return;
 	}
-	const SKDTypes parts = skd_type_params(type);
-	for skd_slice_each(const SKDType* const, elem, parts) {
-		skd_glsl_name_type(glsl, *elem);
+	for (SKDLength n = skd_type_part_count(type), i = 0; i < n; i++) {
+		skd_glsl_name_type(glsl, skd_type_part(type, i));
 	}
 	if (!structure) {
 		return;
 	}
 	SKDStream* const types = glsl->types;
-	const SKDString name = skd_glsl_choose_name(glsl, type->as.structure.name, 0);
+	const SKDString name = skd_glsl_choose_name(glsl, skd_type_nominal_name(type), 0);
 	skd_glsl_insert_name(glsl, type, name);
 	skd_fmt(types, "struct {} {{\n", name);
 	for (SKDLength n = skd_type_length(type), i = 0; i < n; i++) {
 		skd_stream_print_char(types, '\t');
-		skd_glsl_type(glsl, types, skd_slice_load(type->parts, i));
+		skd_glsl_type(glsl, types, skd_type_member(type, i));
 		skd_stream_print_char(types, ' ');
 		skd_glsl_field(glsl, types, type, i);
 		skd_stream_print(types, SKD_STRING(";\n"));
@@ -458,7 +499,7 @@ static void skd_glsl_literal(SKDGLSL* glsl, SKDStream* stream, const SKDType* ty
 	const SKDScalarKind kind = scalar.kind;
 	const SKDUint32 bits = scalar.bits;
 	const SKDBool real = kind == SKD_SCALAR_KIND_FLOAT;
-	glsl->int64 |= bits == 64;
+	skd_glsl_require_scalar(glsl, scalar);
 	// Infinity and NaN are written as a division by zero because GLSL has no literal for either.
 	const SKDFloat32 value = skd_f32_from_bits((SKDUint32)imm);
 	// Literals of a width with no suffix in GLSL are wrapped in a constructor.
@@ -512,17 +553,11 @@ static void skd_glsl_value(SKDGLSL* glsl, SKDStream* stream, const SKDType* type
 
 static SKDBool skd_glsl_out_of_range(const SKDGLSL* glsl, const SKDIRInst* inst) {
 	const SKDIROpcode opcode = skd_ir_opcode(inst);
-	const SKDIRValues operands = skd_ir_operands(inst);
-	const SKDLength last = skd_slice_length(operands) - 1;
-	if ((opcode != SKD_IR_EXTRACT && opcode != SKD_IR_INSERT && opcode != SKD_IR_ACCESS)
-	 || !skd_ir_is_literal_at(inst, last))
-	{
-		return false;
-	}
-	const SKDUint32 at = skd_slice_load(operands, last);
-	const SKDType* const type = skd_type_nonref(skd_glsl_type_of(glsl, skd_ir_index(inst, 0)));
-	const SKDLength length = skd_type_length(type);
-	return at > 0x7fffffff || (length != 0 && at >= length);
+	const SKDLength last = skd_slice_length(skd_ir_operands(inst)) - 1;
+	const SKDIRFunction* const fn = glsl->base.function;
+	return (opcode == SKD_IR_EXTRACT || opcode == SKD_IR_INSERT || opcode == SKD_IR_ACCESS)
+	    && skd_ir_is_literal_at(inst, last)
+	    && (skd_ir_index(inst, last) > 0x7fffffff || !skd_ir_is_constant(fn, inst, last));
 }
 
 static SKDGLSLIndex skd_glsl_index(const SKDGLSL* glsl, const SKDIRInst* inst) {
@@ -595,11 +630,11 @@ static void skd_glsl_constant(SKDGLSL* glsl, SKDStream* stream, const SKDType* t
 	SKDLength count = 0;
 	const SKDType* elem = skd_glsl_elem(type, &count);
 	const SKDScalarType component = skd_type_scalar_of(type);
-	const SKDType scalar = skd_type_scalar(component.kind, component.bits);
+	const SKDType* const scalar = skd_type_scalar(component.kind, component.bits);
 	const SKDBool vector = type->kind == SKD_TYPE_KIND_VECTOR;
 	if (vector || type->kind == SKD_TYPE_KIND_MATRIX) {
 		count = vector ? skd_type_lanes(type) : (SKDLength)skd_type_cols(type) * skd_type_rows(type);
-		elem = &scalar;
+		elem = scalar;
 	} else if (!elem && type->kind != SKD_TYPE_KIND_STRUCT) {
 		skd_glsl_literal(glsl, stream, type, data[(*offset)++]);
 		return;
@@ -607,7 +642,7 @@ static void skd_glsl_constant(SKDGLSL* glsl, SKDStream* stream, const SKDType* t
 	skd_glsl_type(glsl, stream, type);
 	skd_stream_print_char(stream, '(');
 	for (SKDLength i = 0; i < count; i++) {
-		const SKDType* const at = elem ? elem : skd_slice_load(type->parts, i);
+		const SKDType* const at = elem ? elem : skd_type_member(type, i);
 		skd_glsl_separate(stream, i);
 		skd_glsl_constant(glsl, stream, at, data, offset);
 	}
@@ -629,7 +664,7 @@ static void skd_glsl_base(SKDGLSL* glsl, SKDStream* stream, const SKDGLSLAccessC
 	} else {
 		const SKDIRBind kind = (SKDIRBind)global->binding.kind;
 		const SKDString data = skd_ir_bind_is_buffer(kind) ? SKD_STRING(".data") : SKD_STRING("");
-		skd_fmt(stream, "{}_{}{}", skd_ir_bind_name(kind), global->binding.number, data);
+		skd_fmt(stream, "{}_{}{}", skd_ir_bind_row(kind)->name, global->binding.number, data);
 	}
 }
 
@@ -664,7 +699,7 @@ static void skd_glsl_reference(SKDGLSL* glsl, SKDStream* stream, SKDIRValue valu
 }
 
 static void skd_glsl_operands(SKDGLSL* glsl, SKDStream* stream, const SKDIRInst* inst) {
-	const SKDLength first = skd_ir_is_typed(skd_ir_opcode(inst));
+	const SKDLength first = skd_ir_names_type(skd_ir_opcode(inst));
 	for (SKDLength n = skd_slice_length(skd_ir_operands(inst)), i = first; i < n; i++) {
 		skd_glsl_separate(stream, i - first);
 		skd_glsl_operand(glsl, stream, inst, i);
@@ -712,9 +747,10 @@ static void skd_glsl_splat(SKDGLSL* glsl, SKDStream* stream, const SKDIRInst* in
 static void skd_glsl_infix(SKDGLSL* glsl, SKDStream* stream, const SKDIRInst* inst,
                            SKDString symbol)
 {
-	skd_glsl_operand(glsl, stream, inst, 0);
+	const SKDLength first = skd_ir_names_type(skd_ir_opcode(inst));
+	skd_glsl_operand(glsl, stream, inst, first);
 	skd_fmt(stream, " {} ", symbol);
-	skd_glsl_operand(glsl, stream, inst, 1);
+	skd_glsl_operand(glsl, stream, inst, first + 1);
 }
 
 #define skd_glsl_print_call(glsl, stream, inst, name) \
@@ -734,33 +770,46 @@ static void skd_glsl_operator(SKDGLSL* glsl, SKDStream* stream, const SKDIRInst*
                               SKDIROpcode opcode)
 {
 	const SKDOperator op = SKD_GLSL_OPCODES[opcode].op;
-	const SKDString symbol = skd_operator_name(op);
+	const SKDString symbol = skd_operator_row(op)->name;
 	const SKDString vector = SKD_GLSL_OPCODES[opcode].name;
-	const SKDType* const left = skd_glsl_operand_type(glsl, inst, 0);
-	const SKDBool unary = skd_slice_length(skd_ir_operands(inst)) == 1;
+	const SKDLength first = skd_ir_names_type(opcode);
+	const SKDType* const left = skd_glsl_operand_type(glsl, inst, first);
+	const SKDBool unary = skd_slice_length(skd_ir_operands(inst)) == first + 1;
 	const SKDType* const wide = left->kind == SKD_TYPE_KIND_VECTOR || unary
 		? left
-		: skd_glsl_operand_type(glsl, inst, 1);
+		: skd_glsl_operand_type(glsl, inst, first + 1);
 	const SKDBool has_function = wide->kind == SKD_TYPE_KIND_VECTOR && skd_string_length(vector) != 0;
 	if (unary && !has_function) {
+		const SKDBool parens = op == SKD_OPERATOR_SUB && skd_ir_is_literal_at(inst, first);
 		skd_stream_print(stream, symbol);
-		skd_glsl_operand(glsl, stream, inst, 0);
+		if (parens) {
+			skd_stream_print_char(stream, '(');
+		}
+		skd_glsl_operand(glsl, stream, inst, first);
+		if (parens) {
+			skd_stream_print_char(stream, ')');
+		}
 	} else if (unary) {
 		skd_glsl_print_call_(glsl, stream, inst, vector);
+	} else if (!has_function && (op == SKD_OPERATOR_LSHIFT || op == SKD_OPERATOR_RSHIFT)) {
+		// GLSL shifts a vector by a scalar but not a scalar by a vector.
+		skd_glsl_splat(glsl, stream, inst, first, wide);
+		skd_fmt(stream, " {} ", symbol);
+		skd_glsl_operand(glsl, stream, inst, first + 1);
 	} else if (!has_function) {
 		skd_glsl_infix(glsl, stream, inst, symbol);
 	} else if (op == SKD_OPERATOR_LAND || op == SKD_OPERATOR_LOR) {
 		const SKDUint32 lanes = skd_type_lanes(wide);
 		skd_fmt(stream, "bvec{}(uvec{}(", lanes, lanes);
-		skd_glsl_splat(glsl, stream, inst, 0, wide);
+		skd_glsl_splat(glsl, stream, inst, first, wide);
 		skd_fmt(stream, ") {} uvec{}(", vector, lanes);
-		skd_glsl_splat(glsl, stream, inst, 1, wide);
+		skd_glsl_splat(glsl, stream, inst, first + 1, wide);
 		skd_stream_print(stream, SKD_STRING("))"));
 	} else {
 		skd_fmt(stream, "{}(", vector);
-		skd_glsl_splat(glsl, stream, inst, 0, wide);
+		skd_glsl_splat(glsl, stream, inst, first, wide);
 		skd_stream_print(stream, SKD_STRING(", "));
-		skd_glsl_splat(glsl, stream, inst, 1, wide);
+		skd_glsl_splat(glsl, stream, inst, first + 1, wide);
 		skd_stream_print_char(stream, ')');
 	}
 }
@@ -775,10 +824,11 @@ static void skd_glsl_cast_word(SKDGLSL* glsl, SKDStream* stream, const SKDIRInst
 		skd_glsl_value(glsl, stream, type, operand);
 		return;
 	}
-	const SKDType word = skd_type_scalar(kind, 32);
-	SKDSequentialType vector;
-	skd_type_sequential(&vector, SKD_TYPE_KIND_VECTOR, &word, skd_type_lanes(type));
-	const SKDType* const target = type->kind == SKD_TYPE_KIND_VECTOR ? &vector.type : &word;
+	const SKDType* const word = skd_type_scalar(kind, 32);
+	const SKDTypeCounted vector = {
+		{ SKD_TYPE_KIND_VECTOR, 0, 0, 0 }, word, SKD_NULLPTR, skd_type_lanes(type)
+	};
+	const SKDType* const target = type->kind == SKD_TYPE_KIND_VECTOR ? &vector.base : word;
 	skd_glsl_construct(glsl, stream, target, type, operand);
 }
 
@@ -794,7 +844,7 @@ static void skd_glsl_image(SKDGLSL* glsl, SKDStream* stream, const SKDIRInst* in
 	const SKDIRValue source = skd_ir_index(inst, 0);
 	const SKDType* const image = skd_glsl_type_of(glsl, source);
 	const SKDLength mark = skd_vec_length(glsl->indexes);
-	const SKDBool sampled = image->as.image.kind != SKD_IMAGE_STORAGE;
+	const SKDBool sampled = !skd_type_is_image(image);
 	const SKDType* type = SKD_NULLPTR;
 	SKDGLSLAccessChain chain;
 	skd_glsl_trace_chain(glsl, source, &chain);
@@ -828,7 +878,7 @@ static void skd_glsl_query(SKDGLSL* glsl, SKDStream* stream, const SKDIRInst* in
 	const SKDType* const image = skd_glsl_type_of(glsl, skd_ir_index(inst, 0));
 	const SKDIROpcode opcode = skd_ir_opcode(inst);
 	const SKDUint32 row = (opcode == SKD_IR_QUERYLEVELS) + 2u * (opcode == SKD_IR_QUERYSAMPLES);
-	const SKDBool storage = image->as.image.kind == SKD_IMAGE_STORAGE;
+	const SKDBool storage = skd_type_is_image(image);
 	const SKDBool lod = row == 0 && skd_type_is_mipmapped(image);
 	if (row != 0 && glsl->base.options->es) {
 		const SKDString what = row == 1 ? SKD_STRING("level") : SKD_STRING("sample");
@@ -848,16 +898,16 @@ static void skd_glsl_query(SKDGLSL* glsl, SKDStream* stream, const SKDIRInst* in
 
 static void skd_glsl_sample(SKDGLSL* glsl, SKDStream* stream, const SKDIRInst* inst) {
 	const SKDIROpcode opcode = skd_ir_dense(skd_ir_opcode(inst));
-	const SKDIROpcode plain = skd_ir_plain(opcode);
+	const SKDIROpcode uncompared = skd_ir_uncompared(opcode);
 	const SKDBool sparse = opcode != skd_ir_opcode(inst);
-	const SKDBool compared = plain != opcode;
+	const SKDBool compared = uncompared != opcode;
 	const SKDLength mask = skd_ir_image_mask(skd_ir_opcode(inst));
 	const SKDLength count = skd_slice_length(skd_ir_operands(inst));
 	const SKDLength bias = skd_ir_image_operand(inst, SKD_IR_IMAGE_BIAS);
 	const SKDUint32 bits = skd_ir_index(inst, mask);
 	const SKDType* const image = skd_glsl_type_of(glsl, skd_ir_index(inst, 0));
-	const SKDBool cube = image->as.image.dimensions == 6;
-	const SKDBool layered = image->as.image.layered;
+	const SKDBool cube = skd_type_is_cube(image);
+	const SKDBool layered = skd_type_is_layered(image);
 	const SKDUint32 lanes = skd_type_coordinates(image) + layered;
 	const SKDBool clamped = (bits & SKD_IR_IMAGE_CLAMP) != 0;
 	const SKDString head = sparse ? SKD_STRING("sparseTexture") : SKD_STRING("texture");
@@ -866,9 +916,9 @@ static void skd_glsl_sample(SKDGLSL* glsl, SKDStream* stream, const SKDIRInst* i
 	const SKDString clamp = clamped ? SKD_STRING("Clamp") : SKD_STRING("");
 	const SKDString arb = sparse || clamped ? SKD_STRING("ARB") : SKD_STRING("");
 	SKDString kind = SKD_STRING("Lod");
-	if (plain == SKD_IR_SAMPLE) {
+	if (uncompared == SKD_IR_SAMPLE) {
 		kind = SKD_STRING("");
-	} else if (plain == SKD_IR_GATHER) {
+	} else if (uncompared == SKD_IR_GATHER) {
 		kind = SKD_STRING("Gather");
 	} else if ((bits & SKD_IR_IMAGE_GRAD) != 0) {
 		kind = SKD_STRING("Grad");
@@ -886,7 +936,7 @@ static void skd_glsl_sample(SKDGLSL* glsl, SKDStream* stream, const SKDIRInst* i
 	skd_fmt(stream, "{}{}{}{}{}{}(", head, kind, offset, offsets, clamp, arb);
 	skd_glsl_image(glsl, stream, inst, 1, compared);
 	skd_stream_print(stream, SKD_STRING(", "));
-	const SKDBool packed = compared && plain != SKD_IR_GATHER && lanes < 4;
+	const SKDBool packed = compared && uncompared != SKD_IR_GATHER && lanes < 4;
 	if (packed) {
 		skd_fmt(stream, "vec{}(", lanes + 1);
 	}
@@ -936,12 +986,13 @@ static void skd_glsl_lod(SKDGLSL* glsl, SKDStream* stream, const SKDGLSLFrame* f
                          const SKDIRInst* inst)
 {
 	const SKDIRValue result = skd_ir_result(inst);
-	SKDSequentialType pair;
-	skd_type_sequential(&pair, SKD_TYPE_KIND_VECTOR, skd_glsl_type_of(glsl, result), 2);
+	const SKDTypeCounted pair = {
+		{ SKD_TYPE_KIND_VECTOR, 0, 0, 0 }, skd_glsl_type_of(glsl, result), SKD_NULLPTR, 2
+	};
 	if (glsl->base.options->es) {
 		skd_glsl_fail(glsl, "GLSL ES has no query of the level of detail");
 	}
-	skd_glsl_declare_(glsl, stream, frame, SKD_STRING(""), &pair.type, result, SKD_STRING("_l = "));
+	skd_glsl_declare_(glsl, stream, frame, SKD_STRING(""), &pair.base, result, SKD_STRING("_l = "));
 	skd_stream_print(stream, SKD_STRING("textureQueryLod("));
 	skd_glsl_texel(glsl, stream, inst, 1);
 	skd_stream_print(stream, SKD_STRING(");\n"));
@@ -1024,10 +1075,6 @@ static void skd_glsl_bitcast(SKDGLSL* glsl, SKDStream* stream, const SKDIRInst* 
 }
 
 static void skd_glsl_subgroup(SKDGLSL* glsl, SKDStream* stream, const SKDIRInst* inst) {
-	static const SKDGenExtension EXTENSIONS[] = {
-#define SKD(name, text, kind, bits, ctype, glsl, vec, subgroup, ...) SKD_GEN_EXT_##subgroup,
-#include "tab/scalar.inl"
-	};
 	static const SKDString OPERATIONS[4] = {
 		SKD_STRING_INIT(""), SKD_STRING_INIT("Inclusive"), SKD_STRING_INIT("Exclusive"),
 		SKD_STRING_INIT("Clustered")
@@ -1044,7 +1091,7 @@ static void skd_glsl_subgroup(SKDGLSL* glsl, SKDStream* stream, const SKDIRInst*
 	};
 	const SKDIROpcode opcode = skd_ir_opcode(inst);
 	const SKDLength count = skd_slice_length(skd_ir_operands(inst));
-	const SKDLength first = skd_ir_is_typed(opcode);
+	const SKDLength first = skd_ir_names_type(opcode);
 	const SKDBool scan = skd_ir_is_scan(opcode);
 	const SKDBool clustered = scan && count == 3;
 	const SKDBool constant = opcode == SKD_IR_SIMDBROADCAST || opcode == SKD_IR_QUADBROADCAST;
@@ -1055,9 +1102,10 @@ static void skd_glsl_subgroup(SKDGLSL* glsl, SKDStream* stream, const SKDIRInst*
 	if (clustered && skd_ir_index(inst, 1) != SKD_IR_SCAN_REDUCE) {
 		skd_glsl_fail(glsl, "the GLSL target only clusters reductions");
 	} else if (constant && !skd_ir_is_literal_at(inst, 1)) {
-		skd_glsl_fail(glsl, "'{}' needs a constant lane in GLSL", skd_ir_opcode_name(opcode));
+		skd_glsl_fail(glsl, "'{}' needs a constant lane in GLSL", SKD_IR_OPCODES[opcode].name);
 	}
-	skd_glsl_require(glsl, EXTENSIONS[skd_type_scalar_row(skd_type_scalar_of(type))], true);
+	const SKDLength row = skd_type_scalar_row(skd_type_scalar_of(type));
+	skd_glsl_require(glsl, SKD_GLSL_SCALARS[row].subgroup, true);
 	skd_glsl_require(glsl, SKD_GEN_EXT_SUBGROUP_CLUSTERED, clustered);
 	if (opcode == SKD_IR_SIMDBALLOTCOUNT || opcode == SKD_IR_QUADSWAP) {
 		skd_fmt(stream, "{}(", NAMES[opcode == SKD_IR_QUADSWAP][skd_ir_index(inst, 1)]);
@@ -1188,7 +1236,7 @@ static void skd_glsl_expression(SKDGLSL* glsl, SKDStream* stream, const SKDIRIns
 	case SKD_IR_IMGLOAD: {
 		// st[x, y] -> texelFetch(texture_N, ivec2(x, y), 0)
 		const SKDType* const image = skd_glsl_type_of(glsl, skd_ir_index(inst, 0));
-		const SKDBool fetch = image->as.image.kind != SKD_IMAGE_STORAGE;
+		const SKDBool fetch = !skd_type_is_image(image);
 		skd_stream_print(stream, fetch ? SKD_STRING("texelFetch(") : SKD_STRING("imageLoad("));
 		skd_glsl_texel(glsl, stream, inst, 1);
 		if (skd_slice_length(operands) == 3) {
@@ -1203,12 +1251,12 @@ static void skd_glsl_expression(SKDGLSL* glsl, SKDStream* stream, const SKDIRIns
 	default: break;
 	}
 	skd_glsl_require(glsl, SKD_GEN_EXT_GPU_SHADER5, opcode == SKD_IR_FMA);
-	if (skd_ir_opcode_effect(opcode) == SKD_IR_EFFECT_CONVERGENT) {
+	if (SKD_IR_OPCODES[opcode].effect == SKD_IR_EFFECT_CONVERGENT) {
 		skd_glsl_subgroup(glsl, stream, inst);
 	} else if (SKD_GLSL_OPCODES[opcode].op != SKD_OPERATOR_NONE) {
 		skd_glsl_operator(glsl, stream, inst, opcode);
 	} else if (skd_string_length(SKD_GLSL_OPCODES[opcode].name) == 0) {
-		skd_glsl_fail(glsl, "the GLSL target does not have '{}'", skd_ir_opcode_name(opcode));
+		skd_glsl_fail(glsl, "the GLSL target does not have '{}'", SKD_IR_OPCODES[opcode].name);
 	} else {
 		skd_glsl_print_call_(glsl, stream, inst, SKD_GLSL_OPCODES[opcode].name);
 	}
@@ -1241,7 +1289,8 @@ static void skd_glsl_return(SKDGLSL* glsl, SKDStream* stream, const SKDGLSLFrame
 		                  && binding.number == SKD_IR_BUILTIN_SAMPLEMASK;
 		skd_stream_print_repeat(stream, '\t', frame->depth);
 		if (binding.kind != SKD_IR_BIND_BUILTIN) {
-			skd_fmt(stream, "out_{}{} = ", binding.number, SKD_GLSL_INDICES[binding.index][1]);
+			skd_fmt(stream, "out_{}{} = ", binding.number,
+				SKD_GLSL_INDICES[skd_ir_bind_index(binding)][1]);
 		} else {
 			const SKDString cast = mask ? SKD_STRING("int(") : SKD_STRING("");
 			skd_fmt(stream, "{} = {}", SKD_GLSL_BUILTINS[binding.number].name, cast);
@@ -1281,7 +1330,7 @@ static void skd_glsl_call(SKDGLSL* glsl, SKDStream* stream, const SKDGLSLFrame* 
 	skd_fmt(stream, "{}(", glsl->fn_names[function_id]);
 	for skd_slice_enumerate(i, params) {
 		skd_glsl_separate(stream, i);
-		if (skd_slice_load(params, i)->kind != SKD_TYPE_KIND_REFERENCE) {
+		if (skd_slice_load(params, i)->kind != SKD_TYPE_KIND_REF) {
 			skd_glsl_operand(glsl, stream, inst, i + 1);
 		} else {
 			skd_glsl_reference(glsl, stream, skd_slice_load(operands, i + 1));
@@ -1431,32 +1480,22 @@ static void skd_glsl_loop(SKDGLSL* glsl, SKDStream* stream, const SKDGLSLFrame* 
 	skd_glsl_line(stream, frame, "}}\n");
 }
 
-static SKDBool skd_glsl_is_constant(const SKDGLSL* glsl, const SKDIRInst* inst) {
-	if (skd_ir_opcode(inst) != SKD_IR_CONSTRUCT) {
-		return false;
-	}
-	for skd_slice_enumerate(i, skd_ir_operands(inst)) {
-		if (!skd_ir_is_literal_at(inst, i) && !glsl->constants[skd_ir_index(inst, i)]) {
-			return false;
-		}
-	}
-	return true;
-}
-
 static void skd_glsl_define(SKDGLSL* glsl, SKDStream* stream, const SKDGLSLFrame* frame,
                             const SKDIRBlock* block, const SKDIRInst* inst)
 {
 	const SKDIROpcode opcode = skd_ir_opcode(inst);
 	const SKDIRValue result = skd_ir_result(inst);
 	const SKDType* const type = skd_glsl_type_of(glsl, result);
-	const SKDUint32 fast = skd_gen_math(glsl->base.options, block->fast);
+	const SKDUint32 fast = skd_ir_is_invariant(&glsl->invariant, result)
+		? 0
+		: skd_gen_math(glsl->base.options, block->fast);
 	if (!result) {
-		skd_glsl_fail(glsl, "the GLSL target does not have '{}'", skd_ir_opcode_name(opcode));
+		skd_glsl_fail(glsl, "the GLSL target does not have '{}'", SKD_IR_OPCODES[opcode].name);
 	}
-	const SKDBool precise = SKD_GLSL_OPCODES[opcode].math
+	const SKDBool precise = SKD_IR_OPCODES[opcode].kinds == SKD_KINDS_FLOAT
 	                     && (fast & SKD_IR_FAST_TRANSFORMS) != SKD_IR_FAST_TRANSFORMS
 	                     && skd_type_kinds(type) == 1u << SKD_SCALAR_KIND_FLOAT;
-	const SKDBool constant = skd_glsl_is_constant(glsl, inst);
+	const SKDBool constant = skd_gen_is_constant(inst, glsl->constants);
 	glsl->constants[result] = constant;
 	const SKDString qualifier = precise
 		? SKD_STRING("precise ")
@@ -1555,7 +1594,7 @@ static void skd_glsl_atomic(SKDGLSL* glsl, SKDStream* stream, const SKDGLSLFrame
 	} else if (scalar.bits == 64 && !options->gl_shader_atomic_int64) {
 		option = SKD_STRING("gl_shader_atomic_int64");
 	}
-	const SKDString name = skd_ir_opcode_name(opcode);
+	const SKDString name = SKD_IR_OPCODES[opcode].name;
 	if (scalar.bits < 32 || (opcode == SKD_IR_ATOMICCMPXCHG && real)) {
 		skd_glsl_fail(glsl, "the GLSL target does not have '{}' on '{}'", name, target);
 	} else if (real && options->es) {
@@ -1698,16 +1737,16 @@ static void skd_glsl_signature(SKDGLSL* glsl, SKDStream* stream, SKDUint32 funct
 	skd_fmt(stream, " {}(", glsl->fn_names[function_id]);
 	for skd_slice_enumerate(i, params) {
 		const SKDType* const param = skd_slice_load(params, i);
-		const SKDBool reference = param->kind == SKD_TYPE_KIND_REFERENCE;
+		const SKDBool reference = param->kind == SKD_TYPE_KIND_REF;
 		skd_glsl_separate(stream, i);
 		skd_stream_print(stream, reference ? SKD_STRING("inout ") : SKD_STRING(""));
 		skd_glsl_type(glsl, stream, param);
 		skd_fmt(stream, " r{}", skd_slice_load(args, i));
 	}
-	for (SKDLength n = tuple ? skd_slice_length(result->parts) : 0, i = 0; i < n; i++) {
+	for (SKDLength n = tuple ? skd_type_length(result) : 0, i = 0; i < n; i++) {
 		skd_glsl_separate(stream, skd_slice_length(params) + i);
 		skd_stream_print(stream, SKD_STRING("out "));
-		skd_glsl_type(glsl, stream, skd_slice_load(result->parts, i));
+		skd_glsl_type(glsl, stream, skd_type_member(result, i));
 		skd_fmt(stream, " out_{}_", i);
 	}
 	skd_stream_print_char(stream, ')');
@@ -1721,7 +1760,9 @@ static void skd_glsl_body(SKDGLSL* glsl, SKDStream* stream, const SKDGLSLFrame* 
 	glsl->stamps = SKD_ALLOC_ARRAY(ctx, &scratch->allocator, SKDUint32, count, true);
 	glsl->places = SKD_ALLOC_ARRAY(ctx, &scratch->allocator, SKDLength, count, true);
 	glsl->constants = SKD_ALLOC_ARRAY(ctx, &scratch->allocator, SKDBool, count, true);
+	glsl->invariant = skd_ir_invariant_values(frame->function, ctx);
 	skd_glsl_block(glsl, stream, frame, skd_ir_body(frame->function));
+	skd_release_scratch_bitset(ctx, &glsl->invariant);
 	skd_release_scratch(ctx, scratch);
 }
 
@@ -1735,16 +1776,23 @@ static void skd_glsl_varying(SKDGLSL* glsl, SKDIRBinding binding, const SKDType*
 {
 	SKDStream* const stream = glsl->globals;
 	const SKDString direction = output ? SKD_STRING("out") : SKD_STRING("in");
-	const SKDIRInterpolate mode = binding.kind == SKD_IR_BIND_LOCATION
+	const SKDBool located = binding.kind == SKD_IR_BIND_LOCATION;
+	const SKDIRInterpolate mode = located
 		? (SKDIRInterpolate)binding.interpolate
 		: SKD_IR_INTERPOLATE_SMOOTH;
-	const SKDString index = SKD_GLSL_INDICES[binding.index][0];
-	const SKDString qualifier = SKD_GLSL_INTERPOLATIONS[mode];
-	skd_glsl_require(glsl, SKD_GEN_EXT_NOPERSPECTIVE, mode == SKD_IR_INTERPOLATE_NO_PERSPECTIVE);
-	skd_glsl_require(glsl, SKD_GEN_EXT_DUAL_SOURCE, binding.index != 0);
-	skd_fmt(stream, "layout(location = {}{}) {}{} ", binding.number, index, qualifier, direction);
+	const SKDIRSampling sampling = located ? (SKDIRSampling)binding.sampling : SKD_IR_SAMPLING_CENTER;
+	const SKDUint8 blend = skd_ir_bind_index(binding);
+	const SKDString index = SKD_GLSL_INDICES[blend][0];
+	const SKDString invariant = skd_ir_bind_invariant(binding)
+		? SKD_STRING("invariant ")
+		: SKD_STRING("");
+	skd_glsl_require(glsl, SKD_GLSL_INTERPOLATIONS[mode].extension, true);
+	skd_glsl_require(glsl, SKD_GLSL_SAMPLINGS[sampling].extension, true);
+	skd_glsl_require(glsl, SKD_GEN_EXT_DUAL_SOURCE, blend != 0);
+	skd_fmt(stream, "layout(location = {}{}) {}{}{}{} ", binding.number, index, invariant,
+		SKD_GLSL_INTERPOLATIONS[mode].qualifier, SKD_GLSL_SAMPLINGS[sampling].qualifier, direction);
 	skd_glsl_type(glsl, stream, type);
-	skd_fmt(stream, " {}_{}{};\n", direction, binding.number, SKD_GLSL_INDICES[binding.index][1]);
+	skd_fmt(stream, " {}_{}{};\n", direction, binding.number, SKD_GLSL_INDICES[blend][1]);
 }
 
 static void skd_glsl_main(SKDGLSL* glsl) {
@@ -1764,17 +1812,22 @@ static void skd_glsl_main(SKDGLSL* glsl) {
 	}
 	for skd_slice_enumerate(i, entry->outputs) {
 		const SKDIRBinding binding = skd_slice_load(entry->outputs, i);
-		const SKDType* const field = skd_slice_load(result->parts, i);
+		const SKDType* const field = skd_type_member(result, i);
 		if (binding.kind != SKD_IR_BIND_BUILTIN) {
 			skd_glsl_varying(glsl, binding, field, true);
 			continue;
 		}
 		skd_glsl_require(glsl, SKD_GLSL_BUILTINS[binding.number].extension, true);
+		const SKDString name = SKD_GLSL_BUILTINS[binding.number].name;
 		if (field->kind == SKD_TYPE_KIND_ARRAY) {
-			const SKDUint64 length = skd_type_length(field);
-			skd_stream_print(globals, SKD_STRING("out "));
+			const SKDString qual = skd_ir_bind_invariant(binding)
+				? SKD_STRING("invariant out ")
+				: SKD_STRING("out ");
+			skd_stream_print(globals, qual);
 			skd_glsl_type(glsl, globals, skd_type_elem(field));
-			skd_fmt(globals, " {}[{}];\n", SKD_GLSL_BUILTINS[binding.number].name, length);
+			skd_fmt(globals, " {}[{}];\n", name, skd_type_length(field));
+		} else if (skd_ir_bind_invariant(binding)) {
+			skd_fmt(globals, "invariant {};\n", name);
 		} else if (binding.number == SKD_IR_BUILTIN_DEPTH && depth != SKD_IR_DEPTH_ANY) {
 			skd_glsl_require(glsl, SKD_GEN_EXT_CONSERVATIVE_DEPTH, true);
 			skd_fmt(globals, "layout({}) out float gl_FragDepth;\n", SKD_GLSL_DEPTHS[depth]);
@@ -1817,22 +1870,31 @@ static void skd_glsl_images(SKDGLSL* glsl) {
 		const SKDUint8 access = glsl->uses[i] & 3;
 		const SKDBool sampled = binding.kind == SKD_IR_BIND_TEXTURE;
 		const SKDBool shadow = (glsl->samples[i] & SKD_IR_SAMPLE_COMPARED) != 0;
-		const SKDBool formatted = (glsl->uses[i] & 8) != 0;
-		const SKDBool unformatted = !sampled && !formatted && (access & 1) != 0;
+		const SKDBool atomic = (glsl->uses[i] & 8) != 0;
+		const SKDIRFormat chosen = skd_ir_bind_format(binding);
 		const SKDScalarKind texel = skd_type_texel(global->symbol.type).kind;
-		const SKDString format = formatted ? SKD_GLSL_FORMATS[texel] : SKD_STRING("");
-		const SKDImageType image = global->symbol.type->as.image;
+		const SKDUint8 api = es ? SKD_IR_FORMAT_ES : SKD_IR_FORMAT_GLSL;
+		const SKDString api_name = es ? SKD_STRING("GLSL ES") : SKD_STRING("GLSL");
+		skd_gen_check_format(&glsl->base, chosen, api, api_name, !sampled && atomic, SKD_STATUS_GEN);
+		const SKDIRFormat format = chosen != SKD_IR_FORMAT_NONE
+			? chosen
+			: (atomic ? skd_ir_format_atomic(texel) : SKD_IR_FORMAT_NONE);
+		const SKDBool unformatted = !sampled && format == SKD_IR_FORMAT_NONE && (access & 1) != 0;
+		const SKDTypeImage* const image = skd_type_as_image(global->symbol.type);
 		if (es) {
-			if (image.dimensions == 1) {
+			if (image->dimensions == 1) {
 				skd_glsl_fail(glsl, "GLSL ES has no 1D images or textures");
-			} else if (image.layered && image.dimensions == 6) {
+			} else if (skd_type_is_layered(image) && skd_type_is_cube(image)) {
 				skd_glsl_fail(glsl, "GLSL ES 3.10 has no layered cubes");
-			} else if (image.multisampled && !sampled) {
+			} else if (skd_type_is_multisampled(image) && !sampled) {
 				skd_glsl_fail(glsl, "GLSL ES has no multisampled images");
-			} else if (image.multisampled && image.layered) {
+			} else if (skd_type_is_multisampled(image) && skd_type_is_layered(image)) {
 				skd_glsl_fail(glsl, "GLSL ES 3.10 has no layered multisampled textures");
 			} else if (unformatted) {
 				skd_glsl_fail(glsl, "GLSL ES cannot read an image that has no format");
+			} else if (!sampled && access == 3 && !skd_ir_format_is_atomic(format)) {
+				skd_glsl_fail(glsl, "GLSL ES cannot read and write an image of format '{}'",
+					skd_ir_format_row(format)->name);
 			}
 		}
 		skd_glsl_require(glsl, SKD_GEN_EXT_FORMATTED, unformatted);
@@ -1840,9 +1902,12 @@ static void skd_glsl_images(SKDGLSL* glsl) {
 			? SKD_STRING("")
 			: (access == 1 ? SKD_STRING("readonly ") : SKD_STRING("writeonly "));
 		const SKDString highp = es ? SKD_STRING("highp ") : SKD_STRING("");
-		skd_fmt(globals, "layout(binding = {}{}) uniform {}{}", number, format, qualifier, highp);
+		const SKDString comma = format != SKD_IR_FORMAT_NONE ? SKD_STRING(", ") : SKD_STRING("");
+		const SKDString name = skd_ir_format_row(format)->name;
+		skd_fmt(globals, "layout(binding = {}{}{}) uniform {}{}", number, comma, name, qualifier,
+			highp);
 		skd_glsl_opaque_type(globals, global->symbol.type, sampled, shadow);
-		skd_fmt(globals, " {}_{};\n", skd_ir_bind_name((SKDIRBind)binding.kind), number);
+		skd_fmt(globals, " {}_{};\n", skd_ir_bind_row((SKDIRBind)binding.kind)->name, number);
 	}
 }
 
@@ -1856,23 +1921,45 @@ static void skd_glsl_declare_buffer(SKDGLSL* glsl, const SKDIRGlobal* global) {
 	const SKDType* const type = global->symbol.type;
 	const SKDUint32 number = global->binding.number;
 	const SKDIRBind bind = (SKDIRBind)global->binding.kind;
-	const SKDLayoutRule rule = skd_gen_check_gl_buffer(&glsl->base, global);
+	const SKDLayoutRule rule = skd_gen_check_gl_buffer(&glsl->base, bind, type);
 	const SKDString layout = skd_gen_layout_name(rule);
-	const SKDString block = skd_ir_bind_name(bind);
+	const SKDString block = skd_ir_bind_row(bind)->name;
 	SKDString kind = SKD_STRING("uniform");
 	SKDString title = SKD_STRING("Constant");
 	if (bind == SKD_IR_BIND_STORAGE) {
 		kind = SKD_STRING("buffer");
 		title = SKD_STRING("Storage");
 	}
-	skd_fmt(globals, "layout({}, binding = {}) {} {}_{} {{\n\t", layout, number, kind, title, number);
-	if (skd_type_unsized(type)) {
+	const SKDUint64 slot = skd_ir_bind_register(glsl->counts, global->binding);
+	skd_fmt(globals, "layout({}, binding = {}) {} {}_{} {{\n\t", layout, slot, kind, title, number);
+	if (skd_type_is_unsized(type)) {
 		skd_glsl_type(glsl, globals, skd_type_elem(type));
 		skd_fmt(globals, " data[];\n}} {}_{};\n", block, number);
 	} else {
 		skd_glsl_type(glsl, globals, type);
 		skd_fmt(globals, " data;\n}} {}_{};\n", block, number);
 	}
+}
+
+static void skd_glsl_declare_immediates(SKDGLSL* glsl) {
+	SKDContext* const ctx = glsl->base.ctx;
+	SKDStream* const globals = glsl->globals;
+	SKDVec(SKDIRImmediate) members = skd_acquire_scratch_vec(ctx, SKDIRImmediate, 8);
+	glsl->immediates = true;
+	if (glsl->base.options->es) {
+		skd_glsl_fail(glsl, "GLSL ES has no offsets in uniform blocks for immediates");
+	}
+	skd_ir_immediates(glsl->base.module, ctx, &members);
+	skd_stream_print(globals, SKD_STRING("layout(std140, binding = 0) uniform Immediates {\n"));
+	for skd_vec_each(const SKDIRImmediate, member, members) {
+		skd_gen_check_gl_buffer(&glsl->base, SKD_IR_BIND_IMMEDIATE, member->type);
+		skd_glsl_name_type(glsl, member->type);
+		skd_fmt(globals, "\tlayout(offset = {}) ", member->offset);
+		skd_glsl_type(glsl, globals, member->type);
+		skd_fmt(globals, " immediate_{};\n", member->offset);
+	}
+	skd_stream_print(globals, SKD_STRING("};\n"));
+	skd_release_scratch_vec(ctx, members);
 }
 
 static void skd_glsl_name_inst(void* udata, SKDIRInst* inst) {
@@ -1892,6 +1979,11 @@ static void skd_glsl_name_inst(void* udata, SKDIRInst* inst) {
 	SKDStream* const globals = glsl->globals;
 	if (global->storage == SKD_IR_STORAGE_BOUND && binding.kind == SKD_IR_BIND_HEAP) {
 		skd_glsl_fail(glsl, "OpenGL has no heap for '{}'", type);
+	} else if (global->storage == SKD_IR_STORAGE_BOUND && binding.kind == SKD_IR_BIND_IMMEDIATE) {
+		if (!glsl->immediates) {
+			skd_glsl_declare_immediates(glsl);
+		}
+		return;
 	} else if (global->storage == SKD_IR_STORAGE_BOUND) {
 		if (skd_ir_bind_is_buffer((SKDIRBind)binding.kind) && !(glsl->uses[global_id] & 4)) {
 			skd_glsl_declare_buffer(glsl, global);
@@ -1922,16 +2014,17 @@ static void skd_glsl_name_inst(void* udata, SKDIRInst* inst) {
 	V(o, indexes, SKDGLSLIndex, 64) V(o, fn_names, SKDString, 16) V(o, worklist, SKDUint32, 16) \
 	V(o, uses, SKDUint8, 16) V(o, samples, SKDUint8, 16)
 
-static void skd_glsl_init(SKDGLSL* glsl) {
+static void skd_glsl_init(SKDGLSL* glsl, SKDStack* stack) {
 	SKDStream** const streams[] = { &glsl->types, &glsl->globals, &glsl->prototypes, &glsl->bodies };
 	SKDGenerator* const base = &glsl->base;
 	SKDContext* const ctx = base->ctx;
-	glsl->text = skd_acquire_scratch(ctx);
+	glsl->text = stack->arena;
 	skd_acquire_scratch_members(SKD_GLSL_SCRATCH, glsl)
 	skd_glsl_add_words(glsl, SKD_GLSL_RESERVED, 1);
 	skd_glsl_add_words(glsl, SKD_GLSL_BUILTIN_FUNCTIONS, 2);
 	skd_glsl_add_words(glsl, SKD_GLSL_GENERATED, 4);
 	const SKDLength n_globals = skd_slice_length(base->module->globals);
+	glsl->counts = skd_ir_bind_counts(base->module);
 	skd_vec_resize(ctx, glsl->uses, n_globals);
 	skd_vec_resize(ctx, glsl->samples, n_globals);
 	skd_vec_resize(ctx, glsl->fn_names, skd_slice_length(base->module->functions));
@@ -1946,7 +2039,6 @@ static void skd_glsl_init(SKDGLSL* glsl) {
 
 static void skd_glsl_fini(SKDGLSL* glsl) {
 	SKDContext* const ctx = glsl->base.ctx;
-	skd_release_scratch(ctx, glsl->text);
 	for (SKDLength n = SKD_COUNTOF(glsl->buffers), i = n - 1; i < n; i--) {
 		skd_release_scratch_stream(ctx, &glsl->buffers[i]);
 	}
@@ -1960,11 +2052,11 @@ static void skd_glsl_write(SKDGLSL* glsl, SKDStream* stream) {
 	if (es) {
 		if (glsl->int64) {
 			skd_glsl_fail(glsl, "GLSL ES has no 64-bit integers");
-		} else if (glsl->extensions >> SKD_GEN_EXT_CLAMP & 1) {
+		} else if (skd_glsl_has_ext(glsl, SKD_GEN_EXT_CLAMP)) {
 			skd_glsl_fail(glsl, "GLSL ES has no clamp on the level of detail");
-		} else if (glsl->extensions >> SKD_GEN_EXT_DRAW & 1) {
+		} else if (skd_glsl_has_ext(glsl, SKD_GEN_EXT_DRAW)) {
 			skd_glsl_fail(glsl, "GLSL ES has no base vertex or base instance");
-		} else if (glsl->extensions >> SKD_GEN_EXT_VIEWPORT_LAYER & 1) {
+		} else if (skd_glsl_has_ext(glsl, SKD_GEN_EXT_VIEWPORT_LAYER)) {
 			skd_glsl_fail(glsl, "GLSL ES has no layer or viewport written by a vertex shader");
 		}
 	}
@@ -1972,7 +2064,8 @@ static void skd_glsl_write(SKDGLSL* glsl, SKDStream* stream) {
 	// Everything is written into buffers first because these flags are only settled once every body
 	// is written.
 	for (SKDUint32 i = 0; i < SKD_GEN_EXT_COUNT; i++) {
-		const SKDBool needed = (glsl->extensions >> i & 1) && (es || !SKD_GLSL_EXTENSIONS[i].es);
+		const SKDBool needed = skd_glsl_has_ext(glsl, (SKDGenExtension)i)
+		                    && (es || !SKD_GLSL_EXTENSIONS[i].es);
 		if (needed && skd_string_length(SKD_GLSL_EXTENSIONS[i].name) != 0) {
 			skd_fmt(stream, "#extension {} : require\n", SKD_GLSL_EXTENSIONS[i].name);
 		}
@@ -1986,11 +2079,6 @@ static void skd_glsl_write(SKDGLSL* glsl, SKDStream* stream) {
 		skd_buffer_stream_result(&glsl->buffers[i], &text);
 		skd_stream_print(stream, text);
 	}
-}
-
-static SKDBool skd_glsl_no_return(void* udata, SKDIRInst* inst) {
-	(void)udata;
-	return skd_ir_opcode(inst) != SKD_IR_RETURN;
 }
 
 static void skd_glsl_functions(SKDGLSL* glsl) {
@@ -2008,9 +2096,9 @@ static void skd_glsl_functions(SKDGLSL* glsl) {
 		skd_stream_print(prototypes, SKD_STRING(";\n"));
 		skd_stream_print(bodies, SKD_STRING(" {\n"));
 		skd_glsl_body(glsl, bodies, &frame);
-		if (result->kind != SKD_TYPE_KIND_TUPLE
-		 && skd_ir_visit(fn, skd_ir_body(fn), skd_glsl_no_return, SKD_NULLPTR))
-		{
+		const SKDIRSummary* const summary =
+			skd_ir_summary(glsl->base.module, fn, glsl->base.ctx);
+		if (result->kind != SKD_TYPE_KIND_TUPLE && (summary->flags & SKD_IR_SUMMARY_RETURNS) == 0) {
 			skd_glsl_declare_(glsl, bodies, &frame, SKD_STRING(""), result, 0, SKD_STRING(";\n"));
 			skd_glsl_line(bodies, &frame, "return r0;\n");
 		}
@@ -2022,9 +2110,9 @@ static void skd_glsl_functions(SKDGLSL* glsl) {
 	skd_glsl_images(glsl);
 }
 
-static void skd_glsl_execute(void* udata) {
+static void skd_glsl_execute(SKDStack* stack, void* udata) {
 	SKDGLSL* const glsl = (SKDGLSL*)udata;
-	skd_glsl_init(glsl);
+	skd_glsl_init(glsl, stack);
 	skd_glsl_main(glsl);
 	skd_glsl_functions(glsl);
 	skd_glsl_write(glsl, glsl->base.stream);

@@ -250,13 +250,6 @@ static SKDFloat32 skd_vm_alu_math2(SKDFloat32 (*math)(SKDFloat32, SKDFloat32), S
 	return skd_vm_alu_quiet(result, nans);
 }
 
-static SKDUint64 skd_vm_alu_bcount(SKDUint64 x) {
-	x = x - (x >> 1 & 0x5555555555555555ull);
-	x = (x & 0x3333333333333333ull) + (x >> 2 & 0x3333333333333333ull);
-	x = (x + (x >> 4)) & 0x0f0f0f0f0f0f0f0full;
-	return x * 0x0101010101010101ull >> 56;
-}
-
 static SKDUint64 skd_vm_alu_rotate(SKDUint64 x, SKDUint64 n, SKDUint32 bits) {
 	return x << (n & (bits - 1)) | x >> ((0u - n) & (bits - 1));
 }
@@ -332,21 +325,15 @@ static SKDUint64 skd_vm_alu_mulhi(SKDUint64 a, SKDUint64 b, SKDUint32 bits, SKDB
 #define SKD_VM_EACH(suffix, M, F, C, TI, LOAD, STORE, K, name, lower, slots, ...) \
 	SKD_VM_EACH_##slots(K, suffix, M, F, C, TI, LOAD, STORE, name, lower, slots, __VA_ARGS__)
 
-#define SKD_VM_FILL(H) H(illegal, ) H(illegal, ) H(illegal, ) H(illegal, )
-#define SKD_VM_SKIP(H) SKD_VM_FILL(H) SKD_VM_FILL(H)
 #define SKD_VM_FOUR_LANES(x, E, H) E(x##_1) E(x##_2) E(x##_3) E(x##_4)
 #define SKD_VM_FOUR_SCALE SKD_VM_FOUR_LANES
-#define SKD_VM_FOUR_ALIAS SKD_VM_FOUR_LANES
 #define SKD_VM_FOUR_REDUCE(x, E, H) H(illegal, ) E(x##_2) E(x##_3) E(x##_4)
 #define SKD_VM_FOUR(suffix, M, F, C, TI, LOAD, STORE, x, slots, E, H) \
 	SKD_VM_FOUR_##slots(x##_##suffix, E, H)
 
-#define SKD_VM_ROW_INT(x, slots, E, H) \
-	SKD_VM_INT(SKD_VM_FOUR, x, slots, E, H) SKD_VM_SKIP(H)
-#define SKD_VM_ROW_FLOAT(x, slots, E, H) \
-	SKD_VM_SKIP(H) SKD_VM_SKIP(H) SKD_VM_FLOAT(SKD_VM_FOUR, x, slots, E, H)
-#define SKD_VM_ROW_BOOL(x, slots, E, H) \
-	SKD_VM_BOOL(SKD_VM_FOUR, x, slots, E, H) SKD_VM_FILL(H) SKD_VM_SKIP(H)
+#define SKD_VM_ROW_INT(x, slots, E, H)   SKD_VM_INT(SKD_VM_FOUR, x, slots, E, H)
+#define SKD_VM_ROW_FLOAT(x, slots, E, H) SKD_VM_FLOAT(SKD_VM_FOUR, x, slots, E, H)
+#define SKD_VM_ROW_BOOL(x, slots, E, H)  SKD_VM_BOOL(SKD_VM_FOUR, x, slots, E, H)
 
 #define SKD_VM_FN(name) \
 	SKD_INLINE SKDVMFaults name(SKDUint32 fast, void* out, const void* a, const void* b, \
@@ -391,10 +378,10 @@ static SKDUint64 skd_vm_alu_mulhi(SKDUint64 a, SKDUint64 b, SKDUint32 bits, SKDB
                             result, arity, ...) \
 	SKD_VM_FN(skd_vm_alu_##lower##_##suffix##_##N) { \
 		typedef C U; \
-		typedef TI I; \
+		typedef TI S; \
 		const SKDUint32 W = (SKDUint32)sizeof(M) * 8; \
 		(void)sizeof(U); \
-		(void)sizeof(I); \
+		(void)sizeof(S); \
 		(void)W; \
 		SKD_VM_BODY_##slots(slots, N, M, F, C, LOAD, SKD_VM_##result##_TYPE(M), \
 			SKD_VM_##result##_FIELD(F), SKD_VM_##result##_MADE(C), \
@@ -461,7 +448,6 @@ SKD_VM_CONVERSIONS(SKD_VM_CONVERT)
 
 #define SKD_VM_PAIR(P, u, i, E, H) \
 	SKD_VM_FOUR_LANES(P##u, E, H) SKD_VM_FOUR_LANES(P##i, E, H)
-#define SKD_VM_ONE(P, x, E, H) SKD_VM_PAIR(P, x, x, E, H)
 #define SKD_VM_TO_FLOATS(P, w, E, H) \
 	SKD_VM_PAIR(P, uitofp_##w##_f16, sitofp_##w##_f16, E, H) \
 	SKD_VM_PAIR(P, uitofp_##w##_f32, sitofp_##w##_f32, E, H)
@@ -472,22 +458,16 @@ SKD_VM_CONVERSIONS(SKD_VM_CONVERT)
 	SKD_VM_PAIR(P, fptoui_##f##_64, fptosi_##f##_64, E, H)
 
 #define SKD_VM_CONVERTS(P, E, H) \
-	SKD_VM_SKIP(H) SKD_VM_PAIR(P, zext_8_16, sext_8_16, E, H) \
-	SKD_VM_PAIR(P, zext_8_32, sext_8_32, E, H) \
-	SKD_VM_PAIR(P, zext_8_64, sext_8_64, E, H) SKD_VM_TO_FLOATS(P, 8, E, H) \
-	SKD_VM_ONE(P, trunc_16_8, E, H) SKD_VM_SKIP(H) \
-	SKD_VM_PAIR(P, zext_16_32, sext_16_32, E, H) \
-	SKD_VM_PAIR(P, zext_16_64, sext_16_64, E, H) SKD_VM_TO_FLOATS(P, 16, E, H) \
-	SKD_VM_ONE(P, trunc_32_8, E, H) SKD_VM_ONE(P, trunc_32_16, E, H) \
-	SKD_VM_SKIP(H) SKD_VM_PAIR(P, zext_32_64, sext_32_64, E, H) \
-	SKD_VM_TO_FLOATS(P, 32, E, H) \
-	SKD_VM_ONE(P, trunc_64_8, E, H) SKD_VM_ONE(P, trunc_64_16, E, H) \
-	SKD_VM_ONE(P, trunc_64_32, E, H) SKD_VM_SKIP(H) \
-	SKD_VM_TO_FLOATS(P, 64, E, H) \
-	SKD_VM_TO_INTS(P, f16, E, H) SKD_VM_SKIP(H) \
-	SKD_VM_ONE(P, fpext_f16_f32, E, H) \
-	SKD_VM_TO_INTS(P, f32, E, H) SKD_VM_ONE(P, fptrunc_f32_f16, E, H) \
-	SKD_VM_SKIP(H)
+	SKD_VM_PAIR(P, zext_8_16, sext_8_16, E, H) SKD_VM_PAIR(P, zext_8_32, sext_8_32, E, H) \
+	SKD_VM_PAIR(P, zext_8_64, sext_8_64, E, H) SKD_VM_PAIR(P, zext_16_32, sext_16_32, E, H) \
+	SKD_VM_PAIR(P, zext_16_64, sext_16_64, E, H) SKD_VM_PAIR(P, zext_32_64, sext_32_64, E, H) \
+	SKD_VM_FOUR_LANES(P##trunc_16_8, E, H) SKD_VM_FOUR_LANES(P##trunc_32_8, E, H) \
+	SKD_VM_FOUR_LANES(P##trunc_32_16, E, H) SKD_VM_FOUR_LANES(P##trunc_64_8, E, H) \
+	SKD_VM_FOUR_LANES(P##trunc_64_16, E, H) SKD_VM_FOUR_LANES(P##trunc_64_32, E, H) \
+	SKD_VM_TO_FLOATS(P, 8, E, H) SKD_VM_TO_FLOATS(P, 16, E, H) \
+	SKD_VM_TO_FLOATS(P, 32, E, H) SKD_VM_TO_FLOATS(P, 64, E, H) \
+	SKD_VM_TO_INTS(P, f16, E, H) SKD_VM_TO_INTS(P, f32, E, H) \
+	SKD_VM_FOUR_LANES(P##fpext_f16_f32, E, H) SKD_VM_FOUR_LANES(P##fptrunc_f32_f16, E, H)
 
 // Vectors are matrices of one row on the left and of one column on the right.
 #define SKD_VM_PRODUCT(suffix, M, F, C, I, LOAD, STORE, ...) \
@@ -516,14 +496,20 @@ SKD_VM_CONVERSIONS(SKD_VM_CONVERT)
 
 SKD_VM_FLOAT(SKD_VM_PRODUCT, 0)
 
-#define SKD_VM_CASE_NONE(name)
-#define SKD_VM_CASE_INT(name) case SKD_IR_##name: return SKD_VM_OP_##name;
-#define SKD_VM_CASE_FLOAT SKD_VM_CASE_INT
-#define SKD_VM_CASE_BOOL SKD_VM_CASE_INT
+#define SKD_VM_CASE_FIXED(name, lower)
+#define SKD_VM_CASE_CHECKED(name, lower)
+#define SKD_VM_CASE_WIDTHS(name, lower)
+#define SKD_VM_CASE_SCALARS(name, lower)
+#define SKD_VM_CASE_SPLATS(name, lower)
+#define SKD_VM_CASE_CONVERTS(name, lower)
+#define SKD_VM_CASE_LANES(name, lower)  case SKD_IR_##name: return SKD_VM_OP_##name;
+#define SKD_VM_CASE_SCALE               SKD_VM_CASE_LANES
+#define SKD_VM_CASE_REDUCE              SKD_VM_CASE_LANES
+#define SKD_VM_CASE_ALIAS(name, target) case SKD_IR_##name: return SKD_VM_OP_##target;
 
 SKDUint32 skd_vm_kernel(SKDIROpcode opcode) {
 	switch (opcode) {
-#define SKD(name, lower, slots, family, ...) SKD_VM_CASE_##family(name)
+#define SKD(name, lower, slots, family, ...) SKD_VM_CASE_##slots(name, lower)
 #include "tab/vm.inl"
 	default: return SKD_VM_OP_ILLEGAL;
 	}
@@ -545,7 +531,7 @@ SKDUint32 skd_vm_kernel(SKDIROpcode opcode) {
 	SKD_VM_ROW_##family(P##lower, slots, E, H)
 #define SKD_VM_ENTRIES_SCALE SKD_VM_ENTRIES_LANES
 #define SKD_VM_ENTRIES_REDUCE SKD_VM_ENTRIES_LANES
-#define SKD_VM_ENTRIES_ALIAS SKD_VM_ENTRIES_LANES
+#define SKD_VM_ENTRIES_ALIAS(H, E, P, lower, family, slots)
 #define SKD_VM_ENTRIES_CONVERTS(H, E, P, lower, family, slots) SKD_VM_CONVERTS(P, E, H)
 
 #define SKD_VM_NO_KERNEL(x, checked) SKD_NULLPTR,
@@ -751,14 +737,56 @@ SKD_VM_HANDLER(trap) {
 	SKD_VM_NEXT(2);
 }
 
+SKD_INLINE SKDBool skd_vm_charge(SKDVM* vm, SKDUint64 cost) {
+	if (cost > vm->steps) {
+		vm->steps = 0;
+		return false;
+	}
+	vm->steps -= cost;
+	return true;
+}
+
+SKD_INLINE SKDBool skd_vm_step(SKDVM* vm, const SKDUint32* ip, const SKDUint32* target) {
+	const SKDUint64 words = ip >= vm->from ? (SKDUint64)(ip - vm->from) : 0;
+	const SKDUint64 cost = (words >> 2) + 1;
+	vm->from = target;
+	return skd_vm_charge(vm, cost);
+}
+
 SKD_VM_HANDLER(halt) {
-	(void)ip;
-	(void)fp;
+	if (!skd_vm_step(vm, ip, ip)) {
+		return skd_vm_abort(vm, ip, fp, SKD_VM_FAULT(STEPS));
+	}
 	SKD_VM_STOP(vm->faults ? SKD_STATUS_INVALID : SKD_STATUS_OK);
 }
 
 SKD_VM_HANDLER(jump) {
-	SKD_VM_GOTO(ip + (SKDSint32)ip[1], fp);
+	const SKDUint32* const target = ip + (SKDSint32)ip[1];
+	if (!skd_vm_step(vm, ip, target)) {
+		return skd_vm_abort(vm, ip, fp, SKD_VM_FAULT(STEPS));
+	}
+	SKD_VM_GOTO(target, fp);
+}
+
+static SKDBool skd_vm_diff(const SKDUint8* a, const SKDUint8* b, SKDUint64 size, SKDUint64* at) {
+	SKDUint64 i = 0;
+	for (; i + 8 <= size; i += 8) {
+		SKDUint64 x = 0;
+		SKDUint64 y = 0;
+		skd_memory_copy(&x, a + i, 8);
+		skd_memory_copy(&y, b + i, 8);
+		if (x != y) {
+			*at = i;
+			return true;
+		}
+	}
+	for (; i < size; i++) {
+		if (a[i] != b[i]) {
+			*at = i;
+			return true;
+		}
+	}
+	return false;
 }
 
 static SKDBool skd_vm_repeats(SKDVM* vm, const SKDUint32* ip) {
@@ -766,11 +794,19 @@ static SKDBool skd_vm_repeats(SKDVM* vm, const SKDUint32* ip) {
 	const SKDUint64 at = (SKDUint64)(ip - SKD_VM_TEXT);
 	const SKDUint64 sp = skd_vm_address(vm, vm->sp);
 	const SKDUint64 size = skd_slice_length(vm->memory) - sp;
-	if (snapshot->ip == at && snapshot->sp == sp && !vm->escaped
-	 && skd_memory_compare(snapshot->stack, vm->sp, size) == 0)
-	{
-		return true;
-	} else if (snapshot->left != 0) {
+	if (snapshot->ip == at && snapshot->sp == sp && !vm->escaped) {
+		const SKDUint64 w = snapshot->witness;
+		const SKDUint64 chunk = w < size ? SKD_MIN(8, size - w) : 0;
+		if (chunk == 0 || skd_memory_compare(snapshot->stack + w, vm->sp + w, chunk) == 0) {
+			SKDUint64 found = 0;
+			if (!skd_vm_diff(snapshot->stack, vm->sp, size, &found)) {
+				return true;
+			}
+			snapshot->witness = found;
+			skd_vm_charge(vm, found >> 6);
+		}
+	}
+	if (snapshot->left != 0) {
 		snapshot->left--;
 		return false;
 	}
@@ -778,38 +814,57 @@ static SKDBool skd_vm_repeats(SKDVM* vm, const SKDUint32* ip) {
 	snapshot->power = snapshot->power * 2 + 1;
 	snapshot->ip = size <= SKD_VM_SNAPSHOT ? at : 0;
 	snapshot->sp = sp;
+	snapshot->witness = 0;
 	vm->escaped = false;
 	skd_memory_copy(snapshot->stack, vm->sp, SKD_MIN(size, SKD_VM_SNAPSHOT));
 	return false;
 }
 
 SKD_VM_HANDLER(jump_back) {
+	const SKDUint32* const target = ip + (SKDSint32)ip[1];
 	if (vm->steps == 0) {
 		return skd_vm_abort(vm, ip, fp, SKD_VM_FAULT(STEPS));
 	} else if (skd_vm_repeats(vm, ip)) {
 		return skd_vm_abort(vm, ip, fp, SKD_VM_FAULT(ENDLESS));
+	} else if (!skd_vm_step(vm, ip, target)) {
+		return skd_vm_abort(vm, ip, fp, SKD_VM_FAULT(STEPS));
 	}
-	vm->steps--;
-	SKD_VM_GOTO(ip + (SKDSint32)ip[1], fp);
+	SKD_VM_GOTO(target, fp);
 }
 
 SKD_VM_HANDLER(jump_ifnot) {
-	const SKDBool condition = SKD_VM_U32(SKD_VM_AT(1)) != 0;
-	SKD_VM_GOTO(condition ? ip + 3 : ip + (SKDSint32)ip[2], fp);
+	if (SKD_VM_U32(SKD_VM_AT(1)) != 0) {
+		SKD_VM_NEXT(3);
+	}
+	const SKDUint32* const target = ip + (SKDSint32)ip[2];
+	if (!skd_vm_step(vm, ip, target)) {
+		return skd_vm_abort(vm, ip, fp, SKD_VM_FAULT(STEPS));
+	}
+	SKD_VM_GOTO(target, fp);
 }
 
 SKD_VM_CHECKED(jump_ifnot, skd_vm_check_init(vm, ip, fp, SKD_VM_AT(1), 4);)
 
 SKD_VM_HANDLER(jump_if) {
-	const SKDBool condition = SKD_VM_U32(SKD_VM_AT(1)) != 0;
-	SKD_VM_GOTO(condition ? ip + (SKDSint32)ip[2] : ip + 3, fp);
+	if (SKD_VM_U32(SKD_VM_AT(1)) == 0) {
+		SKD_VM_NEXT(3);
+	}
+	const SKDUint32* const target = ip + (SKDSint32)ip[2];
+	if (!skd_vm_step(vm, ip, target)) {
+		return skd_vm_abort(vm, ip, fp, SKD_VM_FAULT(STEPS));
+	}
+	SKD_VM_GOTO(target, fp);
 }
 
 SKD_VM_CHECKED(jump_if, skd_vm_check_init(vm, ip, fp, SKD_VM_AT(1), 4);)
 
 SKD_VM_HANDLER(call) {
+	const SKDUint32* const target = SKD_VM_TEXT + ip[1];
+	if (!skd_vm_step(vm, ip, target)) {
+		return skd_vm_abort(vm, ip, fp, SKD_VM_FAULT(STEPS));
+	}
 	vm->lr = skd_vm_address(vm, (const SKDUint8*)(const void*)(ip + 2));
-	SKD_VM_GOTO(SKD_VM_TEXT + ip[1], fp);
+	SKD_VM_GOTO(target, fp);
 }
 
 SKD_VM_HANDLER(enter) {
@@ -817,18 +872,21 @@ SKD_VM_HANDLER(enter) {
 	const SKDBool overflow = skd_vm_address(vm, frame) < vm->stack_limit + ip[1];
 	SKD_VM_U64(frame) = skd_vm_address(vm, fp);
 	SKD_VM_U64(frame + 8) = vm->lr;
-	if (overflow || vm->steps == 0) {
+	if (overflow || !skd_vm_charge(vm, 1)) {
 		return skd_vm_abort(vm, ip, frame, overflow ? SKD_VM_FAULT(STACK) : SKD_VM_FAULT(STEPS));
 	}
 	vm->sp = frame - ip[1];
-	vm->steps--;
+	vm->from = ip + 2;
 	SKD_VM_GOTO(ip + 2, frame);
 }
 
 SKD_VM_HANDLER(ret) {
-	(void)ip;
+	const SKDUint32* const target = SKD_VM_TEXT + SKD_VM_U64(fp + 8) / 4;
+	if (!skd_vm_step(vm, ip, target)) {
+		return skd_vm_abort(vm, ip, fp, SKD_VM_FAULT(STEPS));
+	}
 	vm->sp = fp + 16;
-	SKD_VM_GOTO(SKD_VM_TEXT + SKD_VM_U64(fp + 8) / 4, SKD_VM_BASE + SKD_VM_U64(fp));
+	SKD_VM_GOTO(target, SKD_VM_BASE + SKD_VM_U64(fp));
 }
 
 SKD_VM_HANDLER(lea) {
@@ -846,7 +904,12 @@ SKD_VM_HANDLER(alloca) {
 	SKD_VM_NEXT(4);
 }
 
-SKD_VM_CHECKED(alloca, skd_vm_uninitialize(vm, SKD_VM_AT(2), ip[3]);)
+#define SKD_VM_CHECK_RANGE(size) \
+	if (!skd_vm_charge(vm, ((SKDUint64)(size) + 511) >> 9)) { \
+		return skd_vm_abort(vm, ip, fp, SKD_VM_FAULT(STEPS)); \
+	}
+
+SKD_VM_CHECKED(alloca, SKD_VM_CHECK_RANGE(ip[3]); skd_vm_uninitialize(vm, SKD_VM_AT(2), ip[3]);)
 
 #define SKD_VM_NOP(name, length, ...) \
 	SKD_VM_HANDLER(name) { \
@@ -854,9 +917,10 @@ SKD_VM_CHECKED(alloca, skd_vm_uninitialize(vm, SKD_VM_AT(2), ip[3]);)
 	} \
 	SKD_VM_CHECKED(name, __VA_ARGS__)
 
-SKD_VM_NOP(undef, 3, skd_vm_uninitialize(vm, SKD_VM_AT(1), ip[2]);)
-SKD_VM_NOP(store_undef, 4, skd_vm_uninitialize(vm, SKD_VM_DEREF(1), ip[2]);)
-SKD_VM_NOP(defined, 3, skd_vm_initialize(vm, SKD_VM_AT(1), ip[2]);)
+SKD_VM_NOP(undef, 3, SKD_VM_CHECK_RANGE(ip[2]); skd_vm_uninitialize(vm, SKD_VM_AT(1), ip[2]);)
+SKD_VM_NOP(store_undef, 4,
+	SKD_VM_CHECK_RANGE(ip[2]); skd_vm_uninitialize(vm, SKD_VM_DEREF(1), ip[2]);)
+SKD_VM_NOP(defined, 3, SKD_VM_CHECK_RANGE(ip[2]); skd_vm_initialize(vm, SKD_VM_AT(1), ip[2]);)
 
 #define SKD_VM_COPY(name, T, w, to, from, count, length) \
 	SKD_VM_HANDLER(name) { \
@@ -869,15 +933,37 @@ SKD_VM_NOP(defined, 3, skd_vm_initialize(vm, SKD_VM_AT(1), ip[2]);)
 	} \
 	SKD_VM_CHECKED(name, skd_vm_copy_initialized(vm, (to), (from), (count) * w);)
 
+#define SKD_VM_COPY_BLOCK(name, T, w, to, from, count, length) \
+	SKD_VM_HANDLER(name) { \
+		const SKDUint32 n = (count); \
+		if (!skd_vm_charge(vm, ((SKDUint64)n * w + 63) >> 6)) { \
+			return skd_vm_abort(vm, ip, fp, SKD_VM_FAULT(STEPS)); \
+		} \
+		SKDUint8* const into = (to); \
+		const SKDUint8* const source = (from); \
+		for (SKDUint32 i = 0; i < n; i++) { \
+			SKD_VM_REF(T, into + i * w) = SKD_VM_REF(const T, source + i * w); \
+		} \
+		SKD_VM_NEXT(length); \
+	} \
+	SKD_VM_CHECKED(name, \
+		const SKDUint32 n = (count); \
+		if ((((SKDUint64)n * w + 63) >> 6) > vm->steps) { \
+			vm->steps = 0; \
+			return skd_vm_abort(vm, ip, fp, SKD_VM_FAULT(STEPS)); \
+		} \
+		skd_vm_copy_initialized(vm, (to), (from), n * w);)
+
 #define SKD_VM_WIDTH(w, T) \
 	SKD_VM_COPY(move_##w, T, w, SKD_VM_AT(1), SKD_VM_AT(2), 1, 3) \
 	SKD_VM_COPY(extract_##w, T, w, SKD_VM_AT(1), SKD_VM_AT(2) + vm->index, 1, 3) \
 	SKD_VM_COPY(insert_##w, T, w, SKD_VM_AT(1) + vm->index, SKD_VM_AT(2), 1, 3) \
 	SKD_VM_COPY(load_##w, T, w, SKD_VM_AT(1), SKD_VM_DEREF(2), 1, 4) \
 	SKD_VM_COPY(store_##w, T, w, skd_vm_stored(vm, SKD_VM_DEREF(1)), SKD_VM_AT(2), 1, 4) \
-	SKD_VM_COPY(move_block_##w, T, w, SKD_VM_AT(1), SKD_VM_AT(2), ip[3], 4) \
-	SKD_VM_COPY(load_block_##w, T, w, SKD_VM_AT(1), SKD_VM_DEREF(2), ip[4], 5) \
-	SKD_VM_COPY(store_block_##w, T, w, skd_vm_stored(vm, SKD_VM_DEREF(1)), SKD_VM_AT(2), ip[4], 5)
+	SKD_VM_COPY_BLOCK(move_block_##w, T, w, SKD_VM_AT(1), SKD_VM_AT(2), ip[3], 4) \
+	SKD_VM_COPY_BLOCK(load_block_##w, T, w, SKD_VM_AT(1), SKD_VM_DEREF(2), ip[4], 5) \
+	SKD_VM_COPY_BLOCK(store_block_##w, T, w, skd_vm_stored(vm, SKD_VM_DEREF(1)), SKD_VM_AT(2), \
+		ip[4], 5)
 
 #define SKD_VM_SPLAT(w, T, N) \
 	SKD_VM_HANDLER(splat_##w##_##N) { \
@@ -1000,9 +1086,10 @@ void skd_vm_init(SKDVM* vm, SKDBytes memory, SKDBitset initialized, SKDUint64 st
 
 SKDStatus skd_vm_run(SKDVM* vm, SKDUint64 entry) {
 	const SKDUint32* ip = SKD_VM_TEXT + entry / 4;
+	vm->from = ip;
 	vm->faults = 0;
 	vm->frames = 0;
-	vm->snapshot.ip = vm->snapshot.power = vm->snapshot.left = 0;
+	vm->snapshot.ip = vm->snapshot.power = vm->snapshot.left = vm->snapshot.witness = 0;
 #ifdef SKD_VM_MUSTTAIL
 	return SKD_VM_DISPATCH(ip)(vm, ip, vm->fp);
 #else
@@ -1013,39 +1100,14 @@ SKDStatus skd_vm_run(SKDVM* vm, SKDUint64 entry) {
 #endif
 }
 
-SKDUint32 skd_vm_place(const SKDType* type, SKDUint64* at) {
-	const SKDUint64 offset = SKD_ALIGN(*at, type->align);
-	*at = offset + type->size;
-	return (SKDUint32)offset;
-}
-
-SKDTypes skd_vm_results(const SKDType* signature) {
-	const SKDType* const result = skd_type_result(signature);
-	return result->kind == SKD_TYPE_KIND_TUPLE
-		? result->parts
-		: skd_agg(SKDTypes){ skd_slice_data(signature->parts), 1 };
-}
-
-SKDUint64 skd_vm_convention(const SKDType* signature, SKDUint32* params, SKDUint32* results) {
-	const SKDTypes inputs = skd_type_params(signature);
-	const SKDTypes outputs = skd_vm_results(signature);
-	SKDUint64 at = 0;
-	for skd_slice_enumerate(i, inputs) {
-		params[i] = skd_vm_place(skd_slice_load(inputs, i), &at);
-	}
-	for skd_slice_enumerate(i, outputs) {
-		results[i] = skd_vm_place(skd_slice_load(outputs, i), &at);
-	}
-	return SKD_ALIGN(at, 16);
-}
-
 SKDBool skd_vm_load_value(const SKDVM* vm, const SKDType* type, const SKDUint8* at,
                           SKDUint64* values, SKDLength* i)
 {
 	const SKDType* const under = skd_type_underlying(type);
 	if (under->kind == SKD_TYPE_KIND_SCALAR) {
-		const SKDUint32 bytes = under->as.scalar.bits / 8;
-		values[(*i)++] = skd_const_decode(under->as.scalar, skd_const_load_bits(at, bytes));
+		const SKDScalarType scalar = skd_type_scalar_of(under);
+		const SKDUint32 bytes = scalar.bits / 8;
+		values[(*i)++] = skd_const_decode(scalar, skd_const_load_bits(at, bytes));
 		return vm->initialized.size == 0 || skd_vm_initialized(vm, at, bytes);
 	}
 	for (SKDLength n = skd_type_length(under), k = 0; k < n; k++) {

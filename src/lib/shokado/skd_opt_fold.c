@@ -22,10 +22,6 @@ static const SKDConst* skd_opt_fold_constant(const SKDOptFold* fold, SKDIRValue 
 	return skd_slice_length(constant->values) != 0 ? constant : SKD_NULLPTR;
 }
 
-static const SKDType* skd_opt_fold_type(const SKDOptFold* fold, SKDIRValue value) {
-	return skd_slice_addr(fold->pass.function->values, value)->type;
-}
-
 static SKDConst skd_opt_fold_operand(const SKDOptFold* fold, const SKDIRInst* inst, SKDLength index,
                                      SKDUint64* storage)
 {
@@ -35,7 +31,8 @@ static SKDConst skd_opt_fold_operand(const SKDOptFold* fold, const SKDIRInst* in
 
 static void skd_opt_fold_eval(SKDOptFold* fold, const SKDIRInst* inst) {
 	const SKDAllocator* const scratch = &fold->pass.scratch->allocator;
-	skd_ir_eval_value(fold->pass.ctx, &fold->eval, fold->constants, inst, scratch);
+	SKDString reason;
+	skd_ir_eval_value(fold->pass.ctx, &fold->eval, fold->constants, inst, scratch, &reason);
 }
 
 static void skd_opt_fold_extract(SKDOptFold* fold, SKDIRInst* inst, SKDIRValue result) {
@@ -67,7 +64,7 @@ static void skd_opt_fold_extract(SKDOptFold* fold, SKDIRInst* inst, SKDIRValue r
 	if (skd_opt_fold_constant(fold, result) || !origin || skd_ir_opcode(origin) != SKD_IR_CONSTRUCT) {
 		return;
 	}
-	const SKDType* const type = skd_opt_fold_type(fold, skd_ir_index(inst, 0));
+	const SKDType* const type = skd_ir_value_type(fold->pass.function, skd_ir_index(inst, 0));
 	if (skd_slice_length(skd_ir_operands(origin)) == skd_type_length(type)) {
 		// extract(construct(a, b, c), 1) -> b
 		skd_ir_pass_replace(&fold->pass, result, skd_ir_operand(origin, idx));
@@ -76,9 +73,10 @@ static void skd_opt_fold_extract(SKDOptFold* fold, SKDIRInst* inst, SKDIRValue r
 
 // A literal in place of the result has its type, as it sits where a value of the type does.
 static void skd_opt_fold_forward(SKDOptFold* fold, SKDIRValue result, SKDIROperand with) {
-	const SKDType* const type = skd_opt_fold_type(fold, result);
+	const SKDIRFunction* const fn = fold->pass.function;
+	const SKDType* const type = skd_ir_value_type(fn, result);
 	const SKDBool scalar = skd_type_underlying(type)->kind == SKD_TYPE_KIND_SCALAR;
-	const SKDBool same = with.literal ? scalar : type == skd_opt_fold_type(fold, with.word);
+	const SKDBool same = with.literal ? scalar : type == skd_ir_value_type(fn, with.word);
 	if (same) {
 		skd_ir_pass_replace(&fold->pass, result, with);
 	}
@@ -118,42 +116,12 @@ static void skd_opt_fold_logic(SKDOptFold* fold, const SKDIRInst* inst, SKDIRVal
 	}
 }
 
-static void skd_opt_fold_load(SKDOptFold* fold, const SKDIRInst* inst, SKDIRValue result) {
-	const SKDIRFunction* const fn = fold->pass.function;
-	const SKDIRInst* source = skd_ir_value_def(fn, skd_ir_index(inst, 0));
-	SKDLength offset = 0;
-	while (source && skd_ir_opcode(source) == SKD_IR_ACCESS) {
-		const SKDIRValue base = skd_ir_index(source, 0);
-		const SKDType* const type = skd_type_nonref(skd_ir_value_type(fn, base));
-		if (!skd_ir_is_constant(fn, source, 1)) {
-			return;
-		}
-		offset += skd_const_offset(type, skd_ir_index(source, 1));
-		source = skd_ir_value_def(fn, base);
-	}
-	if (!source || skd_ir_opcode(source) != SKD_IR_GLOBAL) {
-		return;
-	}
-	const SKDIRGlobal* const global =
-		skd_slice_load(fold->pass.module->globals, skd_ir_index(source, 0));
-	if (global->storage != SKD_IR_STORAGE_CONSTANT || skd_ir_global_is_unset(global)) {
-		return;
-	}
-	const SKDType* const type = skd_opt_fold_type(fold, result);
-	SKDUint64* const data = skd_slice_data(global->data) + offset;
-	fold->constants[result].type = type;
-	fold->constants[result].values = skd_agg(SKDLanes){ data, skd_const_count(type) };
-}
-
 // A query that skips triangles or makes them opaque has only boxes as candidates, and one that skips
 // boxes has only triangles.
 static void skd_opt_fold_candidate(SKDOptFold* fold, const SKDIRInst* inst, SKDIRValue result) {
 	const SKDIRInst* const query = skd_ir_value_def(fold->pass.function, skd_ir_index(inst, 0));
 	SKDUint64 literal;
-	const SKDConst committed = skd_opt_fold_operand(fold, inst, 1, &literal);
-	if (skd_slice_length(committed.values) != 1 || *skd_slice_data(committed.values) != 0 || !query
-	 || skd_ir_opcode(query) != SKD_IR_RAYQUERY)
-	{
+	if (skd_ir_index(inst, 1) != 0 || !query || skd_ir_opcode(query) != SKD_IR_RAYQUERY) {
 		return;
 	}
 	const SKDConst flags = skd_opt_fold_operand(fold, query, 1, &literal);
@@ -169,7 +137,8 @@ static void skd_opt_fold_candidate(SKDOptFold* fold, const SKDIRInst* inst, SKDI
 	}
 
 	if (kind != 0) {
-		skd_ir_pass_replace(&fold->pass, result, skd_ir_literal_of(skd_opt_fold_type(fold, result), kind));
+		const SKDType* const type = skd_ir_value_type(fold->pass.function, result);
+		skd_ir_pass_replace(&fold->pass, result, skd_ir_literal_of(type, kind));
 	}
 }
 
@@ -184,16 +153,14 @@ static void skd_opt_fold_value(SKDOptFold* fold, SKDIRInst* inst) {
 	case SKD_IR_SELECT: skd_opt_fold_select(fold, inst, result); return;
 	case SKD_IR_EXTRACT: skd_opt_fold_extract(fold, inst, result); break;
 	case SKD_IR_LAND: case SKD_IR_LOR: skd_opt_fold_logic(fold, inst, result); break;
-	case SKD_IR_LOAD: skd_opt_fold_load(fold, inst, result); break;
 	case SKD_IR_RQTYPE: skd_opt_fold_candidate(fold, inst, result); return;
 	default: skd_opt_fold_eval(fold, inst); break;
 	}
 	const SKDConst* const constant = skd_opt_fold_constant(fold, result);
-	const SKDType* const type = skd_opt_fold_type(fold, result);
+	const SKDType* const type = skd_ir_value_type(fold->pass.function, result);
 	if (constant && skd_type_underlying(type)->kind == SKD_TYPE_KIND_SCALAR) {
 		const SKDUint64 lane = *skd_slice_data(constant->values);
-		const SKDUint64 imm = skd_ir_eval_canonicalize(&fold->eval, type, lane);
-		skd_ir_pass_replace(&fold->pass, result, skd_ir_literal_of(type, imm));
+		skd_ir_pass_replace(&fold->pass, result, skd_ir_eval_literal(&fold->eval, type, lane));
 	}
 }
 
@@ -210,15 +177,14 @@ static void skd_opt_fold_materialize(SKDOptFold* fold, SKDIRSlot* slot) {
 		return;
 	}
 	const SKDConst* const constant = skd_opt_fold_constant(fold, result);
-	const SKDType* const type = skd_opt_fold_type(fold, result);
+	const SKDType* const type = skd_ir_value_type(fold->pass.function, result);
 	if (!constant || type->kind != SKD_TYPE_KIND_VECTOR || !skd_ir_is_none(pass->replace[result])) {
 		return;
 	}
-	const SKDType* const lane = *skd_slice_data(type->parts);
+	const SKDType* const lane = skd_type_member(type, 0);
 	const SKDUint32 n_lanes = skd_type_lanes(type);
 	for (SKDUint32 i = 0; i < n_lanes; i++) {
-		const SKDUint64 imm = skd_ir_eval_canonicalize(&fold->eval, lane, skd_const_lane(constant, i));
-		lanes[i] = skd_ir_literal_of(lane, imm);
+		lanes[i] = skd_ir_eval_literal(&fold->eval, lane, skd_const_lane(constant, i));
 	}
 	const SKDAllocator* const allocator = &pass->module->arena.allocator;
 	skd_ir_inst_new(pass->ctx, allocator, SKD_IR_CONSTRUCT, 0, result, lanes, n_lanes, &construct);
@@ -242,7 +208,7 @@ static SKDBool skd_opt_fold_splice(SKDOptFold* fold, const SKDIRInst* inst, SKDL
 	const SKDLength n_heads = skd_ir_count_phis(block, 0);
 	const SKDIRInst* const last = skd_ir_block_tail(block);
 	const SKDBool ends = skd_ir_opcode(last) == (loop ? SKD_IR_BREAK : SKD_IR_YIELD);
-	const SKDLength edge = loop ? skd_ir_index(last, 0) : pick;
+	const SKDLength edge = loop && ends ? skd_ir_index(last, 0) : pick;
 	for (SKDLength n = skd_slice_length(inner) - ends, i = n_heads; i < n; i++) {
 		skd_vec_push(pass->ctx, *out, skd_slice_load(inner, i));
 	}
@@ -379,10 +345,7 @@ static void skd_opt_fold_function(SKDIRPass* pass) {
 void skd_opt_fold(SKDIRModule* module, SKDLength* changed, SKDContext* ctx) {
 	SKDOptFold fold;
 	skd_memory_fill(&fold, 0, sizeof fold);
-	skd_ir_pass_init(&fold.pass, module, ctx);
 	fold.eval.module = module;
 	fold.eval.flags = SKD_IR_EVAL_PORTABLE;
-	skd_ir_pass_run(&fold.pass, skd_opt_fold_function);
-	*changed += fold.pass.changed;
-	skd_ir_pass_fini(&fold.pass);
+	*changed += skd_ir_pass_apply(&fold.pass, module, ctx, skd_opt_fold_function, SKD_NULLPTR, false);
 }

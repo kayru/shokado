@@ -3,10 +3,6 @@
 
 // Configuration knobs for Bento.
 
-// Deepest nesting of expressions, statements, and types the parser accepts. Nesting deeper than
-// this is an error.
-#define BTO_PARSE_DEPTH 1024
-
 // Number of tokens the parser reads from the lexer at a time.
 #define BTO_PARSE_TOKENS 64
 
@@ -27,17 +23,6 @@
 // samplers.
 #define BTO_SEMA_SAMPLER_LIMIT 1024
 
-// Number of times one proof about indices, counts, and 'requires' clauses splits a form at the
-// bounds of a 'const for' variable. Past this a form is bounded by the ranges of its unknowns
-// alone, which can refuse an index that is always in range but never accepts one that isn't.
-#define BTO_AFFINE_STEPS (1u << 14)
-
-// Longest chain of 'const for' variables, each bounded by the one before, that one proof follows.
-// Past this a form is bounded by the ranges of its unknowns alone, which can refuse an index that
-// is always in range but never accepts one that isn't. This limit is necessary to bound the stack,
-// as proofs recurse once per variable in the chain.
-#define BTO_AFFINE_DEPTH 64
-
 // Longest identifier given in a 'did you mean' hint.
 #define BTO_SEMA_TYPO_LIMIT 64
 
@@ -46,9 +31,9 @@
 // as each unknown identifier is compared against every visible identifier.
 #define BTO_SEMA_TYPO_BUDGET (1u << 24)
 
-// Maximum length of an array spread with '...' into a compound literal that is copied one element
-// at a time. Longer arrays are copied by a loop. This limit is necessary to keep the size of the
-// IR proportional to the source rather than to the lengths of the arrays.
-#define BTO_BUILD_SPREAD_LIMIT 8
+// Number of times one proof about indices, counts, and 'requires' clauses splits a form at the
+// bounds of a 'const for' variable. Past this a form is bounded by the ranges of its unknowns
+// alone, which can refuse an index that is always in range but never accepts one that isn't.
+#define BTO_AFFINE_STEPS (1u << 14)
 
 #endif

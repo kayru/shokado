@@ -23,7 +23,7 @@ void skd_stream_display(SKDStream* stream, const void* data, SKDUint32 tag) {
 	}
 }
 
-void skd_stream_fail(SKDStream* stream, SKDStatus status) {
+static void skd_stream_fail(SKDStream* stream, SKDStatus status) {
 	if (stream->status == SKD_STATUS_OK) {
 		stream->status = status;
 	}
@@ -102,16 +102,18 @@ static void skd_stream_write_little(SKDStream* stream, SKDUint64 value, SKDUint3
 	skd_stream_write(stream, bytes, size);
 }
 
-#define SKD_STREAM_VALUE(suffix, T) \
-	T skd_stream_read_##suffix(SKDStream* stream) { \
-		return (T)skd_stream_read_little(stream, sizeof(T)); \
-	} \
+#define SKD_STREAM_WRITE(suffix, T) \
 	void skd_stream_write_##suffix(SKDStream* stream, T value) { \
 		skd_stream_write_little(stream, value, sizeof(T)); \
 	}
+#define SKD_STREAM_VALUE(suffix, T) \
+	SKD_STREAM_WRITE(suffix, T) \
+	T skd_stream_read_##suffix(SKDStream* stream) { \
+		return (T)skd_stream_read_little(stream, sizeof(T)); \
+	}
 
-SKD_STREAM_VALUE(u8, SKDUint8)
-SKD_STREAM_VALUE(u16, SKDUint16)
+SKD_STREAM_WRITE(u8, SKDUint8)
+SKD_STREAM_WRITE(u16, SKDUint16)
 SKD_STREAM_VALUE(u32, SKDUint32)
 SKD_STREAM_VALUE(u64, SKDUint64)
 
@@ -160,6 +162,20 @@ void skd_stream_print_repeat(SKDStream* stream, SKDUint8 c, SKDLength count) {
 	for (SKDLength i = 0; i < count; i++) {
 		skd_stream_print_char(stream, c);
 	}
+}
+
+SKDStream* skd_stream_print_quoted(SKDStream* stream, SKDString text) {
+	skd_stream_print_char(stream, '"');
+	for skd_slice_each(const SKDUint8, elem, text) {
+		const SKDUint8 c = *elem;
+		if (c < 0x20 || c > 0x7e || c == '"' || c == '\\') {
+			skd_fmt(stream, "\\{}{}{}", (c >> 6) & 7, (c >> 3) & 7, c & 7);
+		} else {
+			skd_stream_print_char(stream, c);
+		}
+	}
+	skd_stream_print_char(stream, '"');
+	return stream;
 }
 
 static SKDStatus skd_memory_stream_read(SKDStream* stream, SKDOffset offset, void* data,

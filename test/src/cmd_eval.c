@@ -142,7 +142,7 @@ static SKDUint64 eval_value(const SKDType* type, SKDFloat64 x) {
 static SKDBool eval_case(const SKDIRModule* module, const SKDIRFunction* fn, const SKDIRInst* inst,
                          const EvalCase* test, SKDIREvalFlags flags)
 {
-	const SKDLength skip = skd_ir_is_typed(test->opcode);
+	const SKDLength skip = skd_ir_names_type(test->opcode);
 	const SKDIREval eval = { module, fn, test->fast, flags };
 	SKDString reason = skd_string_make(SKD_NULLPTR, 0);
 	SKDUint64 lanes[4];
@@ -157,7 +157,7 @@ static SKDBool eval_case(const SKDIRModule* module, const SKDIRFunction* fn, con
 		operands[skip + k] = skd_agg(SKDConst){ type, { &lanes[k], 1 } };
 	}
 	out = 0;
-	const SKDIREvalResult made = skd_ir_eval(&eval, inst, operands, &out, &reason);
+	const SKDIREvalResult made = skd_ir_eval(&eval, inst, operands, &out, SKD_NULLPTR, &reason);
 	return made == EVAL_RESULTS[flags][test->want]
 	    && (test->want == EVAL_UNSUPPORTED || out == eval_value(test->type, test->value));
 }
@@ -168,20 +168,21 @@ static SKDBool eval_test(Suite* suite) {
 		skd_ir_literal(0), skd_ir_literal(0), skd_ir_literal(0), skd_ir_literal(0)
 	};
 	const SKDIRInst* insts[SKD_COUNTOF(EVAL_CASES)];
-	const SKDType* parts[1] = { SKD_NULLPTR };
 	const SKDType* signature = SKD_NULLPTR;
 	SKDIRModule module;
 	SKDIRBuilder b;
 	skd_ir_module_init(&module, ctx);
-	skd_type_intern(&module.types, ctx, skd_type_void(), &parts[0]);
-	const SKDType value = skd_type_compose(SKD_TYPE_KIND_SIGNATURE, parts, 1);
-	skd_type_intern(&module.types, ctx, value, &signature);
+	const SKDSigSpec spec = {
+		skd_type_void(), skd_agg(SKDTypes){ SKD_NULLPTR, 0 },
+		skd_agg(SKDArgs){ SKD_NULLPTR, 0 }, 0, 0, 0, false
+	};
+	skd_type_make_sig(&module.types, ctx, &spec, &signature);
 	skd_ir_builder_init(&b, &module, ctx);
 	SKDIRFunction* const fn =
 		skd_ir_function_begin(&b, SKD_STRING("cases"), signature, SKD_IR_LINKAGE_INTERNAL, false);
 	for (SKDLength n = SKD_COUNTOF(EVAL_CASES), i = 0; i < n; i++) {
 		const EvalCase* const test = &EVAL_CASES[i];
-		const SKDUint32 count = (SKDUint32)(test->count + skd_ir_is_typed(test->opcode));
+		const SKDUint32 count = (SKDUint32)(test->count + skd_ir_names_type(test->opcode));
 		insts[i] = skd_ir_build(&b, test->opcode, literals, count, &test->type, 1);
 	}
 	skd_ir_build_terminator(&b, SKD_IR_RETURN, SKD_NULLPTR, 0);

@@ -33,13 +33,16 @@ enum SKDLLVMBCVersion {
 typedef enum SKDLLVMBCVersion SKDLLVMBCVersion;
 
 enum SKDLLVMBCAttribute {
-	SKD_LLVMBC_NOUNWIND    = 1u << 0,
-	SKD_LLVMBC_READNONE    = 1u << 1,
-	SKD_LLVMBC_READONLY    = 1u << 2,
-	SKD_LLVMBC_WILLRETURN  = 1u << 3,
-	SKD_LLVMBC_ARGMEMONLY  = 1u << 4,
-	SKD_LLVMBC_CONVERGENT  = 1u << 5,
-	SKD_LLVMBC_NODUPLICATE = 1u << 6
+	SKD_LLVMBC_NONE         = 0,
+	SKD_LLVMBC_NOUNWIND     = 1u << 0,
+	SKD_LLVMBC_READNONE     = 1u << 1,
+	SKD_LLVMBC_READONLY     = 1u << 2,
+	SKD_LLVMBC_WILLRETURN   = 1u << 3,
+	SKD_LLVMBC_ARGMEMONLY   = 1u << 4,
+	SKD_LLVMBC_CONVERGENT   = 1u << 5,
+	SKD_LLVMBC_NODUPLICATE  = 1u << 6,
+	SKD_LLVMBC_NOINLINE     = 1u << 7,
+	SKD_LLVMBC_ALWAYSINLINE = 1u << 8
 };
 
 enum SKDLLVMBCAtomic {
@@ -112,7 +115,6 @@ struct SKDLLVMBCTarget {
 	SKDLLVMBCVersion       version;
 	SKDUint32              index_bits;
 	const SKDUint8*        address_spaces;
-	const SKDUint8*        fast;
 	SKDUint64              flags;
 	SKDLLVMBCPrepare       prepare;        // prepares per-function state before translation
 	SKDLLVMBCLowerArgument lower_argument; // reads a builtin or a parameter binding of the entry
@@ -144,10 +146,9 @@ void skd_llvmbc_generate(SKDGenerator base, const SKDLLVMBCTarget* target, SKDLL
                          void* udata);
 void skd_llvmbc_translate(SKDLLVMBCGen* gen, SKDUint32 result);
 SKDUint32 skd_llvmbc_lower(SKDLLVMBCGen* gen, const SKDType* type);
-SKDUint32 skd_llvmbc_lower_struct(SKDLLVMBCGen* gen, const SKDType* type, SKDBool packed);
 SKDUint32 skd_llvmbc_void(SKDLLVMBCGen* gen);
-SKDUint32 skd_llvmbc_alignment(const SKDType* type);
 const SKDIRFunction* skd_llvmbc_function(const SKDLLVMBCGen* gen);
+SKDBool skd_llvmbc_declares(const SKDLLVMBCGen* gen, SKDUint32 global);
 const SKDLLVMBCAddress* skd_llvmbc_address(const SKDLLVMBCGen* gen, const SKDIRInst* inst,
                                            SKDLength index);
 SKDUint64 skd_llvmbc_index_add(SKDLLVMBCGen* gen, SKDUint64 dynamic, SKDUint64 constant);

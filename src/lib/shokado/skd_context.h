@@ -12,6 +12,14 @@ SKD_EXTERN_C_BEGIN
 
 typedef struct SKDSpan SKDSpan;
 
+// Scratch memory of one execute, released together when the execute returns or raises.
+struct SKDStack {
+	SKDContext* ctx;
+	SKDArena*   arena;
+};
+
+typedef void (*SKDExecute)(SKDStack* stack, void* udata);
+
 struct SKDSpan {
 	SKDString name;
 	SKDUint64 begin;
@@ -25,6 +33,7 @@ struct SKDContext {
 	const SKDExceptHandling* except;
 	SKDExcept*               env;
 	SKDVec(SKDSpan)          spans;    // backed by the system's allocator
+	SKDVec(SKDUint32)        open;     // spans not ended yet, innermost last, backed by the system's allocator
 	SKDArena*                acquired; // acquired scratch arenas, backed by the system's allocator
 	SKDArena*                free;     // released scratch arenas with the first chunk still allocated, backed by the system's allocator
 	SKDBufferStream          message;  // backed by the system's allocator
@@ -38,7 +47,7 @@ SKD_API SKDBool skd_context_init(SKDContext* ctx, const SKDSystem* system,
                                  const SKDReporter* reporter);
 SKD_API void skd_report_(SKDContext* ctx, SKDDiagnostic diag, SKDString format, const SKDAny* args,
                          SKDLength count);
-SKD_API SKDStatus skd_context_execute(SKDContext* ctx, void (*fn)(void* udata), void* udata);
+SKD_API SKDStatus skd_context_execute(SKDContext* ctx, SKDExecute fn, void* udata);
 SKD_API SKDBool skd_raise(SKDContext* ctx, SKDStatus status);
 SKD_API void skd_profile_begin(SKDContext* ctx, SKDString name);
 SKD_API SKDStatus skd_profile_end(SKDContext* ctx, SKDStatus status);
@@ -49,6 +58,13 @@ SKD_API SKDBool skd_context_fini(SKDContext* ctx);
 SKD_API SKDArena* skd_acquire_scratch(SKDContext* ctx);
 SKDHashSeed skd_acquire_seed(SKDContext* ctx);
 SKD_API void skd_release_scratch(SKDContext* ctx, SKDArena* scratch);
+
+// Allocate an object or an array on the stack of an execute. The memory is not freed on its own.
+#define skd_alloca_object(stack, T) \
+	((T*)skd_alloc((stack)->ctx, &(stack)->arena->allocator, sizeof(T), SKD_ALIGNOF(T), false))
+#define skd_alloca_array(stack, T, count) \
+	((T*)skd_alloc_array((stack)->ctx, &(stack)->arena->allocator, sizeof(T), (count), \
+		SKD_ALIGNOF(T), false))
 
 #define skd_acquire_scratch_vec(ctx, T, capacity) \
 	((T*)skd_acquire_scratch_vec_((ctx), sizeof(T), (capacity)))

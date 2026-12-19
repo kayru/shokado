@@ -31,17 +31,25 @@ struct SKDLinker {
 	const SKDType*        different;
 	SKDVec(SKDLinkSource) sources;
 	SKDTable              sources_by_module;
+	SKDTable              globals;
 	SKDSet(SKDString)     given;
 	SKDTable              undefined;
 	SKDSet(SKDString)     imports;
 	SKDSet(SKDIRFile)     files;
-	SKDLength             file_capacity; // of the files of the output
+	SKDVec(SKDIRFile)     storage;
 	SKDIRInstancer        instancer;
 };
 
+typedef struct SKDLinkOptions SKDLinkOptions;
+
+struct SKDLinkOptions {
+	SKDIRModules   modules;
+	SKDEvalOptions eval;
+};
+
+SKD_API SKDLinkOptions skd_link_default_options(void);
 SKD_API void skd_linker_init(SKDLinker* linker, SKDIRBuilder* builder,
-                             const SKDAllocator* allocator, SKDEval* evaluator, SKDIRLocate locate,
-                             const void* udata);
+                             const SKDAllocator* allocator, SKDEval* evaluator);
 SKD_API void skd_linker_fini(SKDLinker* linker);
 SKD_API SKDStatus skd_linker_add(SKDLinker* linker, const SKDIRModule* module);
 SKD_API SKDStatus skd_linker_instantiate(SKDLinker* linker);
@@ -50,8 +58,9 @@ SKD_API SKDStatus skd_linker_instance(SKDLinker* linker, const SKDIRModule* modu
                                       SKDUint32* id);
 SKD_API SKDBool skd_linker_function(const SKDLinker* linker, const SKDIRModule* module,
                                     SKDUint32 function, SKDUint32* id);
-SKD_API SKDStatus skd_link(SKDIRModule* output, const SKDIRModule* const* modules, SKDLength count,
-                           const SKDEvalOptions* options, SKDContext* ctx);
+// Link 'options->modules' into an uninitialized 'output'. 'output' is initialized whether or not
+// linking succeeds and must be finalized with skd_ir_module_fini.
+SKD_API SKDStatus skd_link(const SKDLinkOptions* options, SKDIRModule* output, SKDContext* ctx);
 
 SKD_EXTERN_C_END
 

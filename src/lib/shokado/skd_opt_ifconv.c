@@ -26,7 +26,7 @@ static SKDBool skd_opt_ifconv_speculates(const SKDIRPass* pass, const SKDIRInst*
 		while (source && skd_ir_opcode(source) == SKD_IR_ACCESS) {
 			const SKDIRValue base = skd_ir_index(source, 0);
 			const SKDType* const type = skd_type_nonref(skd_ir_value_type(fn, base));
-			if (!skd_ir_is_constant(fn, source, 1) || skd_type_unsized(type)) {
+			if (!skd_ir_is_constant(fn, source, 1) || skd_type_is_unsized(type)) {
 				return false;
 			}
 			source = skd_ir_value_def(fn, base);
@@ -63,8 +63,7 @@ static SKDBool skd_opt_ifconv_is_convertible(const SKDIRPass* pass, const SKDIRB
 		return false;
 	}
 	for (SKDLength i = 0; i < n_phis; i++) {
-		const SKDTypeKind kind = skd_ir_value_type(fn, skd_ir_result(phis[i].inst))->kind;
-		if (kind != SKD_TYPE_KIND_SCALAR && kind != SKD_TYPE_KIND_VECTOR) {
+		if (!skd_type_is_lane(skd_ir_value_type(fn, skd_ir_result(phis[i].inst)))) {
 			return false;
 		}
 	}
@@ -74,14 +73,20 @@ static SKDBool skd_opt_ifconv_is_convertible(const SKDIRPass* pass, const SKDIRB
 		if (arm->fast != block->fast || skd_ir_opcode(tail) != SKD_IR_YIELD) {
 			return false;
 		}
+		n_moved += skd_slice_length(arm->insts) - 1;
+	}
+	if (n_moved > SKD_OPT_IFCONV_LIMIT) {
+		return false;
+	}
+	for (SKDLength i = 0; i < 2; i++) {
+		const SKDIRBlock* const arm = skd_ir_block(fn, inst, i);
 		for (SKDLength n = skd_slice_length(arm->insts) - 1, j = 0; j < n; j++) {
 			if (!skd_opt_ifconv_speculates(pass, skd_slice_addr(arm->insts, j)->inst)) {
 				return false;
 			}
 		}
-		n_moved += skd_slice_length(arm->insts) - 1;
 	}
-	return n_moved <= SKD_OPT_IFCONV_LIMIT;
+	return true;
 }
 
 static void skd_opt_ifconv_insts(SKDIRPass* pass, SKDIRBlock* block) {
@@ -132,8 +137,5 @@ static void skd_opt_ifconv_function(SKDIRPass* pass) {
 
 void skd_opt_ifconv(SKDIRModule* module, SKDLength* converted, SKDContext* ctx) {
 	SKDIRPass pass;
-	skd_ir_pass_init(&pass, module, ctx);
-	skd_ir_pass_run(&pass, skd_opt_ifconv_function);
-	*converted += pass.changed;
-	skd_ir_pass_fini(&pass);
+	*converted += skd_ir_pass_apply(&pass, module, ctx, skd_opt_ifconv_function, SKD_NULLPTR, false);
 }

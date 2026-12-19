@@ -1,8 +1,8 @@
 import std;
 
-[[opcode(178)]] fn bfi(base: u32, insert: u32, offset: i32, count: i32) -> u32;
-[[opcode(179)]] fn ibfe(base: i32, offset: i32, count: i32) -> i32;
-[[opcode(180)]] fn ubfe(base: u32, offset: i32, count: i32) -> u32;
+[[opcode(178)]] fn bfi(base: u32, insert: u32, offset: u32, count: u32) -> u32;
+[[opcode(179)]] fn ibfe(base: i32, offset: u32, count: u32) -> i32;
+[[opcode(180)]] fn ubfe(base: u32, offset: u32, count: u32) -> u32;
 [[opcode(168)]] fn is_finite(x: f32) -> b32;
 [[opcode(169)]] fn is_normal(x: f32) -> b32;
 [[opcode(206)]] fn as_bits(x: f32) -> u32;

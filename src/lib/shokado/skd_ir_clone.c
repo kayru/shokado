@@ -38,7 +38,7 @@ SKDIRCopy skd_ir_copy_make(SKDContext* ctx, const SKDIRModule* from, SKDIRModule
 	copy.from = from;
 	copy.into = into;
 	copy.types = types;
-	copy.remap = skd_ir_copy_same;
+	copy.remap = skd_agg(SKDIRRemap){ skd_ir_copy_same, SKD_NULLPTR };
 	return copy;
 }
 
@@ -52,10 +52,10 @@ static void skd_ir_copy_inst(const SKDIRCopy* copy, SKDIRInst* inst) {
 	SKDUint32* const operand = skd_slice_data(skd_ir_operands(inst));
 	const SKDIROpcode opcode = skd_ir_opcode(inst);
 	if (skd_ir_names_function(opcode)) {
-		*operand = copy->remap(copy->udata, SKD_IR_SYMBOL_FUNCTION, *operand);
+		*operand = copy->remap.fn(copy->remap.udata, SKD_IR_SYMBOL_FUNCTION, *operand);
 	} else if (opcode == SKD_IR_GLOBAL) {
-		*operand = copy->remap(copy->udata, SKD_IR_SYMBOL_GLOBAL, *operand);
-	} else if (skd_ir_is_typed(opcode)) {
+		*operand = copy->remap.fn(copy->remap.udata, SKD_IR_SYMBOL_GLOBAL, *operand);
+	} else if (skd_ir_names_type(opcode)) {
 		const SKDType* const type = skd_slice_load(copy->from->named, *operand);
 		skd_ir_name_type(copy->into, copy->ctx, skd_ir_copy_type(copy, type), operand);
 	}
@@ -63,7 +63,7 @@ static void skd_ir_copy_inst(const SKDIRCopy* copy, SKDIRInst* inst) {
 
 static SKDUint64 skd_ir_copy_generic(const SKDIRCopy* copy, SKDUint64 id) {
 	return id != SKD_IR_TEMPLATE_NONE
-		? copy->remap(copy->udata, SKD_IR_SYMBOL_TEMPLATE, (SKDUint32)id)
+		? copy->remap.fn(copy->remap.udata, SKD_IR_SYMBOL_TEMPLATE, (SKDUint32)id)
 		: id;
 }
 
@@ -143,7 +143,7 @@ static void skd_ir_clone_begin(SKDIRCloner* cloner) {
 	SKDIRModule* const clone = cloner->clone;
 	skd_type_cloner_init(&cloner->types, cloner->ctx, &clone->types);
 	cloner->copy = skd_ir_copy_make(cloner->ctx, cloner->module, clone, &cloner->types);
-	cloner->copy.udata = cloner;
+	cloner->copy.remap.udata = cloner;
 	skd_ir_clone_slice(cloner, clone->name, cloner->module->name);
 	skd_ir_clone_slice(cloner, clone->files, cloner->module->files);
 	for skd_slice_each(SKDIRFile, file, clone->files) {
@@ -152,7 +152,8 @@ static void skd_ir_clone_begin(SKDIRCloner* cloner) {
 	}
 }
 
-static void skd_ir_clone_execute(void* udata) {
+static void skd_ir_clone_execute(SKDStack* stack, void* udata) {
+	(void)stack;
 	SKDIRCloner* const cloner = (SKDIRCloner*)udata;
 	const SKDIRModule* const module = cloner->module;
 	SKDIRModule* const clone = cloner->clone;
@@ -213,7 +214,8 @@ static SKDIRFunction* skd_ir_extract_declare(SKDIRCloner* cloner, const SKDIRFun
 	return fn;
 }
 
-static void skd_ir_extract_execute(void* udata) {
+static void skd_ir_extract_execute(SKDStack* stack, void* udata) {
+	(void)stack;
 	SKDIRCloner* const cloner = (SKDIRCloner*)udata;
 	const SKDIRModule* const module = cloner->module;
 	SKDIRModule* const piece = cloner->clone;
@@ -224,7 +226,7 @@ static void skd_ir_extract_execute(void* udata) {
 	cloner->global_ids = skd_acquire_scratch_table(ctx);
 	cloner->globals = skd_acquire_scratch_vec(ctx, SKDIRGlobal*, 8);
 	skd_ir_clone_begin(cloner);
-	cloner->copy.remap = skd_ir_extract_id;
+	cloner->copy.remap = skd_agg(SKDIRRemap){ skd_ir_extract_id, cloner };
 	skd_slice_new(ctx, &piece->functions, cloner->allocator, SKD_NULLPTR, count);
 	for skd_slice_enumerate(i, functions) {
 		skd_table_insert(ctx, &cloner->function_ids, skd_slice_load(functions, i), (SKDUint32)i);

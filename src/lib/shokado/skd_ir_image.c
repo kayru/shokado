@@ -43,21 +43,20 @@ struct SKDIRImageFixup {
 };
 
 struct SKDIRImage {
-	SKDContext*                           ctx;          // The context for this image
+	SKDContext*                           ctx;      // The context for this image
 	SKDBool                               writing;
-	SKDLength                             depth;        // of the type being walked, in enclosing types
-	SKDUint8*                             base;         // the bytes given to skd_ir_image_read, after the header
-	SKDUint64                             size;         // bytes of the image when reading, counted from the start of base
-	SKDUint64                             end;          // end of the last object placed, counted from the start of base
-	SKDMap(const void*, SKDIRImageObject) objects;      // by source, in offset order, backed by a scratch arena of the context
-	SKDVec(SKDIRImageFixup)               fixups;       // backed by a scratch arena of the context
-	SKDArena*                             arena;        // the flattened blocks, in a scratch arena of the context
-	SKDSet(const SKDType*)                types;        // claimed, backed by a scratch arena of the context
-	SKDTable                              inst_offsets; // image offset of each instruction written, backed by a scratch arena of the context
-	SKDIRModule*                          module;       // the module read into or written
-	const SKDIRFunction*                  function;     // of that module, being written
-	SKDStream*                            stream;       // of skd_ir_image_write
-	SKDString                             bytes;        // of skd_ir_image_read
+	SKDLength                             depth;    // of the type being walked, in enclosing types
+	SKDUint8*                             base;     // the bytes given to skd_ir_image_read, after the header
+	SKDUint64                             size;     // bytes of the image when reading, counted from the start of base
+	SKDUint64                             end;      // end of the last object placed, counted from the start of base
+	SKDMap(const void*, SKDIRImageObject) objects;  // by source, in offset order, backed by a scratch arena of the context
+	SKDVec(SKDIRImageFixup)               fixups;   // backed by a scratch arena of the context
+	SKDArena*                             arena;    // the flattened blocks, on the stack of the execute
+	SKDSet(const SKDType*)                types;    // claimed, backed by a scratch arena of the context
+	SKDIRModule*                          module;   // the module read into or written
+	const SKDIRFunction*                  function; // of that module, being written
+	SKDStream*                            stream;   // of skd_ir_image_write
+	SKDString                             bytes;    // of skd_ir_image_read
 };
 
 #define skd_ir_image_fail(image, ...) skd_fail((image)->ctx, SKD_STATUS_INVALID, __VA_ARGS__)
@@ -79,8 +78,31 @@ static const SKDUint32 SKD_IR_IMAGE_LAYOUT[] = {
 	(SKDUint32)sizeof(SKDIRGlobal),
 	(SKDUint32)sizeof(SKDIRAlias),
 	(SKDUint32)sizeof(SKDIRFile),
-	(SKDUint32)sizeof(SKDType)
+	(SKDUint32)sizeof(SKDType),
+	(SKDUint32)sizeof(SKDTypeScalar),
+	(SKDUint32)sizeof(SKDTypeSpace),
+	(SKDUint32)sizeof(SKDTypeRef),
+	(SKDUint32)sizeof(SKDTypeCounted),
+	(SKDUint32)sizeof(SKDTypeKeyed),
+	(SKDUint32)sizeof(SKDTypeImage),
+	(SKDUint32)sizeof(SKDTypeTuple),
+	(SKDUint32)sizeof(SKDTypeParam),
+	(SKDUint32)sizeof(SKDTypeFn),
+	(SKDUint32)sizeof(SKDTypeSig),
+	(SKDUint32)sizeof(SKDTypeStruct),
+	(SKDUint32)sizeof(SKDTypeField),
+	(SKDUint32)sizeof(SKDTypeEnum),
+	(SKDUint32)sizeof(SKDTypeDomain),
+	(SKDUint32)sizeof(SKDArg),
+	(SKDUint32)sizeof(SKDEnumerator),
+	(SKDUint32)sizeof(SKDRange),
+	(SKDUint32)sizeof(SKDIRBinding),
+	(SKDUint32)sizeof(SKDIRCallee),
+	(SKDUint32)sizeof(SKDTypeRange)
 };
+
+SKD_STATIC_ASSERT((sizeof SKD_IR_IMAGE_LAYOUT + sizeof(SKDUint64)) % SKD_IR_IMAGE_ALIGNMENT == 0,
+                  "IR image header must leave base 16-byte aligned");
 
 static void skd_ir_image_visit(SKDIRImage* image, const SKDType** type);
 
@@ -163,91 +185,176 @@ static void skd_ir_image_relocate_string(SKDIRImage* image, SKDString* string) {
 	SKD_IR_IMAGE_SLICE(image, *string, SKDUint8);
 }
 
+static SKDBool skd_ir_image_fits_payload(const SKDType* object) {
+	switch (object->kind) {
+	case SKD_TYPE_KIND_SCALAR:
+		return skd_type_scalar_builtin(skd_type_as_scalar(object)->scalar) != SKD_NULLPTR;
+	case SKD_TYPE_KIND_STRUCT: {
+		const SKDTypeStruct* const s = skd_type_as_struct(object);
+		const SKDUint32 defined = SKD_STRUCT_BOUND | SKD_STRUCT_DATA | SKD_STRUCT_FEATURE;
+		return (s->struct_flags & ~defined) == 0 && s->layout < SKD_LAYOUT_COUNT;
+	}
+	case SKD_TYPE_KIND_SPACE:
+		return skd_type_as_space(object)->space < SKD_SPACE_COUNT;
+	case SKD_TYPE_KIND_PARAM:
+		return skd_type_as_param(object)->bound < SKD_BOUND_COUNT;
+	case SKD_TYPE_KIND_SIG: {
+		const SKDTypeSig* const s = skd_type_as_sig(object);
+		return s->implicits <= s->n_params && s->contexts <= s->n_params - s->implicits;
+	}
+	case SKD_TYPE_KIND_IMAGE: {
+		const SKDTypeImage* const img = skd_type_as_image(object);
+		return img->image_kind < SKD_IMAGE_KIND_COUNT
+		    && skd_type_dimension_row(img->dimensions) != SKD_IMAGE_NONE;
+	}
+	default:
+		return true;
+	}
+}
+
 static void skd_ir_image_walk_type(SKDIRImage* image, const SKDType** type) {
-	const SKDLength align = SKD_ALIGNOF(SKDType);
+	const SKDLength size = image->writing && *type ? skd_type_byte_size(*type) : sizeof(SKDType);
 	image->depth++;
-	if (!image->writing && image->depth > SKD_IR_DEPTH) {
+	if (!image->writing && image->depth > SKD_TYPE_DEPTH) {
 		skd_ir_image_damaged(image);
 	} else if (*type) {
-		skd_ir_image_relocate_slice(image, (void**)type, 1, sizeof(SKDType), align, true);
+		skd_ir_image_relocate_slice(image, (void**)type, 1, size, 8, true);
 		skd_ir_image_visit(image, type);
 	}
 	image->depth--;
 }
 
-static void skd_ir_image_walk_types(SKDIRImage* image, SKDTypes* types) {
-	SKD_IR_IMAGE_SLICE(image, *types, const SKDType*);
-	for skd_slice_each(const SKDType*, elem, *types) {
-		skd_ir_image_walk_type(image, elem);
-		if (!*elem) {
-			skd_ir_image_damaged(image);
-		}
+static void skd_ir_image_walk_required(SKDIRImage* image, const SKDType** type) {
+	skd_ir_image_walk_type(image, type);
+	if (!*type) {
+		skd_ir_image_damaged(image);
 	}
 }
 
-static void skd_ir_image_walk_args(SKDIRImage* image, SKDArgs* args) {
-	SKD_IR_IMAGE_SLICE(image, *args, SKDArg);
-	for skd_slice_each(SKDArg, elem, *args) {
-		skd_ir_image_walk_type(image, &elem->type);
-		if (!elem->type) {
-			skd_ir_image_damaged(image);
-		}
-		SKD_IR_IMAGE_SLICE(image, elem->value, SKDUint64);
+static void skd_ir_image_walk_types_inline(SKDIRImage* image, const SKDType** elems,
+                                           SKDLength count)
+{
+	for (SKDLength i = 0; i < count; i++) {
+		skd_ir_image_walk_required(image, &elems[i]);
+	}
+}
+
+static void skd_ir_image_walk_types(SKDIRImage* image, SKDTypes* types) {
+	SKD_IR_IMAGE_SLICE(image, *types, const SKDType*);
+	skd_ir_image_walk_types_inline(image, skd_slice_data(*types), skd_slice_length(*types));
+}
+
+static void skd_ir_image_walk_args_inline(SKDIRImage* image, SKDArg* args, SKDLength count) {
+	for (SKDLength i = 0; i < count; i++) {
+		skd_ir_image_walk_required(image, &args[i].type);
+		SKD_IR_IMAGE_SLICE(image, args[i].value, SKDUint64);
+	}
+}
+
+static void skd_ir_image_walk_count(SKDIRImage* image, const SKDType** param, SKDUint64 count) {
+	skd_ir_image_walk_type(image, param);
+	if (!image->writing && ((*param && count != 0) || (!*param && count > 0xffffffffu))) {
+		skd_ir_image_damaged(image);
 	}
 }
 
 static void skd_ir_image_walk_members(SKDIRImage* image, SKDType* type) {
-	skd_ir_image_walk_types(image, &type->parts);
-	skd_ir_image_walk_args(image, &type->args);
 	switch (type->kind) {
+	case SKD_TYPE_KIND_VECTOR: case SKD_TYPE_KIND_MATRIX: case SKD_TYPE_KIND_ARRAY: {
+		SKDTypeCounted* const c = (SKDTypeCounted*)type;
+		skd_ir_image_walk_required(image, &c->elem);
+		skd_ir_image_walk_count(image, &c->param, c->count);
+		break;
+	}
+	case SKD_TYPE_KIND_TABLE: {
+		SKDTypeKeyed* const k = (SKDTypeKeyed*)type;
+		skd_ir_image_walk_types_inline(image, k->parts, 2);
+		break;
+	}
+	case SKD_TYPE_KIND_REF: {
+		SKDTypeRef* const r = (SKDTypeRef*)type;
+		skd_ir_image_walk_types_inline(image, r->parts, 2);
+		break;
+	}
+	case SKD_TYPE_KIND_IMAGE: {
+		SKDTypeImage* const img = (SKDTypeImage*)type;
+		skd_ir_image_walk_required(image, &img->texel);
+		skd_ir_image_walk_count(image, &img->count_params[0], img->counts[0]);
+		skd_ir_image_walk_count(image, &img->count_params[1], img->counts[1]);
+		break;
+	}
+	case SKD_TYPE_KIND_TUPLE: {
+		SKDTypeTuple* const t = (SKDTypeTuple*)type;
+		skd_ir_image_walk_types_inline(image, (const SKDType**)skd_type_tuple_elems(t), t->n_elems);
+		break;
+	}
+	case SKD_TYPE_KIND_PARAM: {
+		SKDTypeParam* const p = (SKDTypeParam*)type;
+		skd_ir_image_relocate_string(image, &p->name);
+		skd_ir_image_walk_type(image, &p->type);
+		break;
+	}
+	case SKD_TYPE_KIND_FN: {
+		SKDTypeFn* const f = (SKDTypeFn*)type;
+		skd_ir_image_relocate_string(image, &f->name);
+		skd_ir_image_walk_required(image, &f->signature);
+		skd_ir_image_walk_args_inline(image, skd_slice_data(skd_type_fn_args(f)), f->n_args);
+		break;
+	}
+	case SKD_TYPE_KIND_SIG: {
+		SKDTypeSig* const s = (SKDTypeSig*)type;
+		skd_ir_image_walk_required(image, &s->result);
+		SKD_IR_IMAGE_ARRAY(image, s->params, s->n_params, const SKDType*);
+		skd_ir_image_walk_types_inline(image, s->params, s->n_params);
+		SKD_IR_IMAGE_ARRAY(image, s->generics, s->n_generics, SKDArg);
+		skd_ir_image_walk_args_inline(image, s->generics, s->n_generics);
+		break;
+	}
+	case SKD_TYPE_KIND_STRUCT: {
+		SKDTypeStruct* const s = (SKDTypeStruct*)type;
+		SKDTypeField* const fields = (SKDTypeField*)skd_type_struct_fields(s);
+		skd_ir_image_relocate_string(image, &s->name);
+		SKD_IR_IMAGE_ARRAY(image, s->args, s->n_args, SKDArg);
+		skd_ir_image_walk_args_inline(image, s->args, s->n_args);
+		for (SKDLength i = 0; i < s->n_fields; i++) {
+			skd_ir_image_walk_required(image, &fields[i].type);
+			skd_ir_image_relocate_string(image, &fields[i].name);
+			if (!image->writing && fields[i].input > SKD_IR_CONTEXT_COUNT) {
+				skd_ir_image_damaged(image);
+			}
+		}
+		break;
+	}
 	case SKD_TYPE_KIND_ENUM: {
-		SKDEnums* const enums = &type->as.enumeration.enums;
-		skd_ir_image_relocate_string(image, &type->as.enumeration.name);
-		SKD_IR_IMAGE_SLICE(image, *enums, SKDEnumerator);
-		SKD_IR_IMAGE_ARRAY(image, type->as.enumeration.order, skd_slice_length(*enums), SKDUint32);
-		for skd_slice_each(SKDEnumerator, elem, *enums) {
-			skd_ir_image_relocate_string(image, &elem->name);
+		SKDTypeEnum* const e = (SKDTypeEnum*)type;
+		SKDEnumerator* const items = (SKDEnumerator*)skd_type_enum_items(e);
+		skd_ir_image_relocate_string(image, &e->name);
+		skd_ir_image_walk_required(image, &e->underlying);
+		for (SKDLength i = 0; i < e->n_enums; i++) {
+			skd_ir_image_relocate_string(image, &items[i].name);
 		}
 		break;
 	}
 	case SKD_TYPE_KIND_DOMAIN: {
-		const SKDLength count = skd_slice_length(type->as.domain.ranges) + 1;
-		skd_ir_image_relocate_string(image, &type->as.domain.name);
-		SKD_IR_IMAGE_SLICE(image, type->as.domain.ranges, SKDRange);
-		SKD_IR_IMAGE_ARRAY(image, type->as.domain.positions, count, SKDUint64);
+		SKDTypeDomain* const d = (SKDTypeDomain*)type;
+		skd_ir_image_relocate_string(image, &d->name);
+		skd_ir_image_walk_required(image, &d->underlying);
 		break;
 	}
-	case SKD_TYPE_KIND_STRUCT: {
-		SKDStructType* const structure = &type->as.structure;
-		const SKDLength count = skd_type_length(type);
-		skd_ir_image_relocate_string(image, &structure->name);
-		SKD_IR_IMAGE_ARRAY(image, structure->names, count, SKDString);
-		SKD_IR_IMAGE_ARRAY(image, structure->inputs, structure->inputs ? count : 0, SKDUint8);
-		SKD_IR_IMAGE_ARRAY(image, structure->offsets, count, SKDUint64);
-		for (SKDLength i = 0; i < count; i++) {
-			skd_ir_image_relocate_string(image, &structure->names[i]);
-		}
+	default:
 		break;
-	}
-	case SKD_TYPE_KIND_PARAM:
-		skd_ir_image_relocate_string(image, &type->as.param.name);
-		SKD_IR_IMAGE_SLICE(image, type->as.param.values, SKDRange);
-		break;
-	case SKD_TYPE_KIND_FUNCTION: skd_ir_image_relocate_string(image, &type->as.function); break;
-	default: break;
 	}
 }
 
 static void skd_ir_image_adopt(SKDIRImage* image, const SKDType** type) {
 	const SKDType* const object = *type;
-	const SKDTypeKind kind = object->kind;
-	const SKDBool nominal = (kind == SKD_TYPE_KIND_STRUCT && skd_slice_length(object->args) == 0)
-	                     || kind == SKD_TYPE_KIND_ENUM || kind == SKD_TYPE_KIND_DOMAIN;
 	if (image->writing) {
 		return;
-	} else if (object->depth > SKD_IR_DEPTH) {
+	} else if (skd_type_depth(object) > SKD_TYPE_DEPTH) {
 		skd_ir_image_damaged(image);
-	} else if (!nominal && !skd_type_adopt(&image->module->types, image->ctx, type)) {
+	} else if (!skd_type_is_nominal(object)
+	        && !skd_type_adopt(&image->module->types, image->ctx, type))
+	{
 		skd_ir_image_damaged(image);
 	}
 }
@@ -256,8 +363,7 @@ static void skd_ir_image_visit(SKDIRImage* image, const SKDType** type) {
 	SKDType* const object = (SKDType*)*type;
 	const SKDUint64 at = (SKDUint64)((SKDAddress)object - (SKDAddress)image->base);
 	SKDUint32 found = 0;
-	SKDUint32 context = 0;
-	SKDUint8 bytes[2] = { 0, 0 };
+	SKDLength total = 0;
 	// Types are claimed on the first visit.
 	if (skd_set_find(skd_pointer, &image->types, object, &found)) {
 		skd_ir_image_adopt(image, type);
@@ -267,32 +373,23 @@ static void skd_ir_image_visit(SKDIRImage* image, const SKDType** type) {
 	if (image->writing) {
 		skd_ir_image_walk_members(image, object);
 		return;
-	} else if (!skd_ir_image_claim(image, at, sizeof *object, SKD_ALIGNOF(SKDType))) {
+	} else if (object->kind >= SKD_TYPE_KIND_COUNT || !SKD_TYPE_KINDS[object->kind].ir) {
 		skd_ir_image_damaged(image);
-	} else if (object->kind == SKD_TYPE_KIND_STRUCT) {
-		const SKDUint32 defined = SKD_STRUCT_BOUND | SKD_STRUCT_DATA | SKD_STRUCT_FEATURE;
-		bytes[0] = (SKDUint8)(object->as.structure.flags & ~defined);
-	} else if (object->kind == SKD_TYPE_KIND_IMAGE) {
-		skd_memory_copy(&bytes[0], &object->as.image.layered, 1);
-		skd_memory_copy(&bytes[1], &object->as.image.multisampled, 1);
-	} else if (object->kind == SKD_TYPE_KIND_SIGNATURE) {
-		skd_memory_copy(&bytes[0], &object->as.signature.constant, 1);
 	}
-	if ((bytes[0] | bytes[1]) > 1 || object->kind > SKD_TYPE_KIND_POISON
-	 || (object->kind == SKD_TYPE_KIND_SCALAR && object->as.scalar.kind > SKD_SCALAR_KIND_FLOAT)
-	 || (object->kind == SKD_TYPE_KIND_STRUCT && object->as.structure.layout >= SKD_LAYOUT_COUNT))
+	const SKDLength header = skd_type_header_size((SKDTypeKind)object->kind);
+	if (at > image->size || header > image->size - at || !skd_ir_image_fits_payload(object)
+	 || !skd_type_checked_size(object, (SKDLength)(image->size - at), &total)
+	 || !skd_ir_image_claim(image, at, total, 8))
 	{
 		skd_ir_image_damaged(image);
 	}
-	object->depth = SKD_IR_DEPTH + 1;
-	skd_ir_image_walk_members(image, object);
-	const SKDLength n_fields = object->kind == SKD_TYPE_KIND_STRUCT ? skd_type_length(object) : 0;
-	for (SKDLength i = 0; i < n_fields; i++) {
-		if (skd_type_input(object, i, &context) && context >= SKD_IR_CONTEXT_COUNT) {
-			skd_ir_image_damaged(image);
-		}
+	object->flags = (SKDUint16)((object->flags & ~(SKD_TYPE_DEPTH_MASK << SKD_TYPE_DEPTH_SHIFT))
+	                          | ((SKD_TYPE_DEPTH + 1u) << SKD_TYPE_DEPTH_SHIFT));
+	if (!skd_type_fits_kind(object)) {
+		skd_ir_image_damaged(image);
 	}
-	skd_type_derive(object);
+	skd_ir_image_walk_members(image, object);
+	skd_type_finish(object);
 	skd_ir_image_adopt(image, type);
 }
 
@@ -303,7 +400,6 @@ static void skd_ir_image_flatten(SKDIRImage* image, SKDIRBlock** field) {
 	const SKDLength align = SKD_ALIGNOF(SKDIRImageBlock);
 	SKDIRImageBlock* const flat = SKD_ALLOC(ctx, allocator, SKDIRImageBlock, true);
 	const SKDUint64 head = skd_ir_image_place(image, flat, sizeof *flat, align);
-	const SKDUint64 start = SKD_ALIGN(head + sizeof *flat, SKD_ALIGNOF(SKDUint32));
 	SKDLength length = 0, count = 0;
 	SKDLength n_words = 0, n_locations = 0;
 	skd_ir_image_fixup(image, field, head);
@@ -321,8 +417,6 @@ static void skd_ir_image_flatten(SKDIRImage* image, SKDIRBlock** field) {
 		SKDIRInst* const word = (SKDIRInst*)skd_slice_addr(flat->words, n_words);
 		SKDIROperand operands[SKD_IR_LIMIT];
 		const SKDIRImageLocation location = { (SKDUint32)n_words, slot->location };
-		const SKDUint64 at = start + sizeof(SKDUint32) * n_words;
-		skd_table_insert(ctx, &image->inst_offsets, skd_hash_key(inst), (SKDUint32)at);
 		if (slot->location != SKD_LOCATION_NONE) {
 			skd_slice_store(flat->locations, n_locations++, location);
 		}
@@ -354,7 +448,9 @@ static void skd_ir_image_unflatten(SKDIRImage* image, SKDIRBlock** field) {
 	for (SKDLength n = skd_slice_length(flat->words), at = 0; at < n; count++) {
 		const SKDIRInst* const inst = (const SKDIRInst*)skd_slice_addr(flat->words, at);
 		const SKDLength room = n - at;
-		if (skd_ir_head(inst->word) > room || skd_ir_inst_size(inst) > room) {
+		if ((inst->word & SKD_IR_OPCODE_MASK) >= SKD_IR_OPCODE_COUNT
+		 || skd_ir_head(inst->word) > room || skd_ir_inst_size(inst) > room)
+		{
 			skd_ir_image_damaged(image);
 		}
 		at += skd_ir_inst_size(inst);
@@ -390,13 +486,63 @@ static void skd_ir_image_walk_blocks(SKDIRImage* image, SKDIRBlocks* blocks) {
 	}
 }
 
+static SKDUint32 skd_ir_image_results(const SKDIRModule* module, const SKDIRFunction* function,
+                                      const SKDIRInst* inst)
+{
+	const SKDUint32 opcode = skd_ir_opcode(inst);
+	if (opcode != SKD_IR_CALL && opcode != SKD_IR_CALL_CONST) {
+		return SKD_IR_OPCODES[opcode].results;
+	} else if (skd_slice_length(skd_ir_operands(inst)) == 0) {
+		return 0;
+	}
+	const SKDUint32 callee_id = skd_ir_index(inst, 0);
+	const SKDType* type = SKD_NULLPTR;
+	if (opcode == SKD_IR_CALL && callee_id < skd_slice_length(module->functions)) {
+		type = skd_slice_load(module->functions, callee_id)->symbol.type;
+	} else if (opcode == SKD_IR_CALL_CONST && callee_id < skd_slice_length(function->callees)) {
+		type = skd_slice_addr(function->callees, callee_id)->type;
+	}
+	const SKDType* const sig =
+		type && (type->kind == SKD_TYPE_KIND_SIG || type->kind == SKD_TYPE_KIND_PARAM)
+		? skd_type_sig(type)
+		: SKD_NULLPTR;
+	return sig && sig->kind == SKD_TYPE_KIND_SIG
+		? (SKDUint32)skd_slice_length(skd_type_results(sig))
+		: 0;
+}
+
+static void skd_ir_image_refill_defs(const SKDIRModule* module, SKDIRFunctions functions) {
+	for skd_slice_each(SKDIRFunction*, fn, functions) {
+		SKDIRFunction* const function = *fn;
+		const SKDLength n_values = skd_slice_length(function->values);
+		for skd_slice_each(SKDIRBlock*, block, function->blocks) {
+			for skd_slice_each(SKDIRSlot, slot, (*block)->insts) {
+				SKDIRInst* const inst = slot->inst;
+				const SKDIRValue first = skd_ir_result(inst);
+				if (first == SKD_IR_VALUE_NONE) {
+					continue;
+				}
+				const SKDUint32 count = skd_ir_image_results(module, function, inst);
+				for (SKDUint32 k = 0; k < count && k < n_values && first < n_values - k; k++) {
+					SKDIRValueInfo* const info = skd_slice_addr(function->values, first + k);
+					if (!info->def) {
+						info->def = inst;
+					}
+				}
+			}
+		}
+	}
+}
+
 static void skd_ir_image_walk_functions(SKDIRImage* image, SKDIRFunctions functions) {
 	for skd_slice_each(SKDIRFunction*, fn, functions) {
 		image->function = *fn;
 		SKD_IR_IMAGE_TAKE(image, fn, SKDIRFunction);
 		SKDIRFunction* const function = *fn;
 		SKDIRValueInfos* const values = &function->values;
-		SKDUint32 at = 0;
+		if (!image->writing && function->opcode >= SKD_IR_OPCODE_COUNT) {
+			skd_ir_image_damaged(image);
+		}
 		skd_ir_image_relocate_string(image, &function->symbol.name);
 		skd_ir_image_walk_type(image, &function->symbol.type);
 		SKD_IR_IMAGE_SLICE(image, function->callees, SKDIRCallee);
@@ -410,17 +556,13 @@ static void skd_ir_image_walk_functions(SKDIRImage* image, SKDIRFunctions functi
 		skd_ir_image_walk_blocks(image, &function->blocks);
 		SKD_IR_IMAGE_SLICE(image, *values, SKDIRValueInfo);
 		for skd_slice_each(SKDIRValueInfo, info, *values) {
-			const SKDUint64 offset = (SKDUint64)(SKDAddress)info->def;
 			skd_ir_image_walk_type(image, &info->type);
 			if (!info->def) {
 				continue;
 			} else if (image->writing) {
-				skd_table_find_key(&image->inst_offsets, skd_hash_key(info->def), &at);
-				skd_ir_image_fixup(image, &info->def, at);
-			} else if (offset >= image->size) {
-				skd_ir_image_damaged(image);
+				skd_ir_image_fixup(image, &info->def, 0);
 			} else {
-				info->def = (SKDIRInst*)(image->base + offset);
+				skd_ir_image_damaged(image);
 			}
 		}
 	}
@@ -448,6 +590,13 @@ static void skd_ir_image_walk_module(SKDIRImage* image, SKDIRModule* module) {
 	skd_ir_image_walk_types(image, &module->named);
 	skd_ir_image_walk_functions(image, module->functions);
 	skd_ir_image_walk_functions(image, module->templates);
+	if (!image->writing) {
+		skd_ir_image_refill_defs(module, module->functions);
+		skd_ir_image_refill_defs(module, module->templates);
+	}
+	for (SKDLength n = image->writing ? 0 : skd_slice_length(module->templates), i = 0; i < n; i++) {
+		skd_slice_load(module->templates, i)->untrusted = true;
+	}
 	for skd_slice_each(SKDIRGlobal*, global, module->globals) {
 		SKD_IR_IMAGE_TAKE(image, global, SKDIRGlobal);
 		skd_ir_image_relocate_string(image, &(*global)->symbol.name);
@@ -466,11 +615,10 @@ static void skd_ir_image_init(SKDIRImage* image, SKDContext* ctx, SKDIRModule* m
 	image->end = SKD_IR_IMAGE_ALIGNMENT;
 }
 
-static void skd_ir_image_acquire(SKDIRImage* image) {
+static void skd_ir_image_acquire(SKDIRImage* image, SKDStack* stack) {
 	skd_acquire_scratch_set(image->ctx, &image->types, 64);
 	if (image->writing) {
-		image->arena = skd_acquire_scratch(image->ctx);
-		image->inst_offsets = skd_acquire_scratch_table(image->ctx);
+		image->arena = stack->arena;
 		skd_acquire_scratch_map(image->ctx, &image->objects, 256);
 		image->fixups = skd_acquire_scratch_vec(image->ctx, SKDIRImageFixup, 256);
 	}
@@ -480,9 +628,7 @@ static void skd_ir_image_release(SKDIRImage* image) {
 	SKDContext* const ctx = image->ctx;
 	skd_release_scratch_set(ctx, &image->types);
 	skd_release_scratch_vec(ctx, image->fixups);
-	skd_release_scratch_table(ctx, &image->inst_offsets);
 	skd_release_scratch_map(ctx, &image->objects);
-	skd_release_scratch(ctx, image->arena);
 }
 
 static SKDSint32 skd_ir_image_compare(const void* udata, const void* a, const void* b) {
@@ -548,9 +694,9 @@ static void skd_ir_image_emit(const SKDIRImage* image, const SKDIRModule* module
 	}
 }
 
-static void skd_ir_image_execute_write(void* udata) {
+static void skd_ir_image_execute_write(SKDStack* stack, void* udata) {
 	SKDIRImage* const image = (SKDIRImage*)udata;
-	skd_ir_image_acquire(image);
+	skd_ir_image_acquire(image, stack);
 	skd_ir_image_walk_module(image, image->module);
 	skd_ir_image_emit(image, image->module, image->stream);
 	skd_ir_image_release(image);
@@ -568,14 +714,14 @@ SKDStatus skd_ir_image_write(const SKDIRModule* module, SKDStream* stream, SKDCo
 	return skd_profile_end(ctx, skd_context_execute(ctx, skd_ir_image_execute_write, &image));
 }
 
-static void skd_ir_image_execute_read(void* udata) {
+static void skd_ir_image_execute_read(SKDStack* stack, void* udata) {
 	SKDIRImage* const image = (SKDIRImage*)udata;
 	SKDIRModule* const module = image->module;
 	const SKDString bytes = image->bytes;
 	SKDMemoryStream memory;
 	SKDStream* const stream = skd_memory_stream_init(&memory, bytes);
 	SKDBool same = true;
-	skd_ir_image_acquire(image);
+	skd_ir_image_acquire(image, stack);
 	for (SKDLength n = SKD_COUNTOF(SKD_IR_IMAGE_LAYOUT), i = 0; i < n; i++) {
 		same &= skd_stream_read_u32(stream) == SKD_IR_IMAGE_LAYOUT[i];
 	}

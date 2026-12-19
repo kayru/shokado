@@ -13,12 +13,21 @@ enum SKDOperator {
 };
 typedef enum SKDOperator SKDOperator;
 
+typedef struct SKDOperatorRow SKDOperatorRow;
+
+struct SKDOperatorRow {
+	SKDString name;
+	SKDUint8  kinds;
+	SKDBool   enums;
+	SKDBool   matrices;
+};
+
 struct SKDConst {
 	const SKDType* type;
 	SKDLanes       values;
 };
 
-SKD_API SKDString skd_operator_name(SKDOperator op);
+SKD_API const SKDOperatorRow* skd_operator_row(SKDOperator op);
 
 // Radix accepting any literal prefix: 0b, 0o, 0x, or none.
 #define SKD_CONST_RADIX_ANY 0u
@@ -39,11 +48,11 @@ SKD_INLINE SKDBool skd_const_floating(const SKDType* param) {
 }
 
 SKD_INLINE SKDBool skd_const_bounded(const SKDType* type) {
-	return !skd_type_handles(type) && type->nodes <= SKD_CONST_LIMIT;
+	return !skd_type_has_handles(type) && skd_type_nodes(type) <= SKD_CONST_LIMIT;
 }
 
 SKD_INLINE SKDLength skd_const_count(const SKDType* type) {
-	return (SKDLength)type->leaves;
+	return (SKDLength)skd_type_leaves(type);
 }
 
 SKD_INLINE SKDUint64 skd_const_lane(const SKDConst* constant, SKDLength index) {

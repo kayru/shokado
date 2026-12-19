@@ -26,17 +26,9 @@ struct SKDOptLive {
 struct SKDOptReach {
 	SKDBitset  functions;
 	SKDBitset  globals;
-	SKDUint32* work;
-	SKDLength  pending;
 	SKDUint32* function_ids;
 	SKDUint32* global_ids;
 };
-
-static SKDBool skd_opt_dce_count(void* udata, SKDIRInst* inst) {
-	(void)inst;
-	*(SKDLength*)udata += 1;
-	return true;
-}
 
 static void skd_opt_dce_mark(SKDOptLive* live, SKDUint32 id) {
 	if (skd_bitset_test(&live->live, id)) {
@@ -79,7 +71,7 @@ static void skd_opt_dce_number(SKDOptLive* live, const SKDIRBlock* block, SKDUin
 			}
 			live->end[id] = (SKDUint32)live->n_insts;
 			const SKDBool stops = n_blocks != 0 && !skd_ir_falls_through(fn, inst);
-			const SKDUint8 effect = skd_ir_pass_effect_of(live->pass.effects, inst);
+			const SKDUint16 effect = skd_ir_pass_effect_of(live->pass.effects, inst);
 			if (op == SKD_IR_BREAK || op == SKD_IR_CONTINUE) {
 				skd_opt_dce_need(live, loop - 1, id);
 			} else if (stops && parent != 0) {
@@ -125,8 +117,7 @@ static void skd_opt_dce_function(SKDIRPass* pass) {
 	SKDIRFunction* const fn = pass->function;
 	const SKDAllocator* const allocator = &pass->scratch->allocator;
 	const SKDLength removed = live->removed;
-	SKDLength n_insts = 0;
-	skd_ir_visit(fn, skd_ir_body(fn), skd_opt_dce_count, &n_insts);
+	const SKDLength n_insts = skd_ir_summary(pass->module, fn, ctx)->insts;
 	live->n_insts = 0;
 	live->insts = SKD_ALLOC_ARRAY(ctx, allocator, SKDIRInst*, n_insts, true);
 	live->parent = SKD_ALLOC_ARRAY(ctx, allocator, SKDUint32, n_insts, true);
@@ -162,17 +153,15 @@ static void skd_opt_dce_function(SKDIRPass* pass) {
 	}
 }
 
-static SKDBool skd_opt_dce_reach(void* udata, SKDIRInst* inst) {
-	SKDOptReach* const reach = (SKDOptReach*)udata;
-	const SKDIROpcode op = skd_ir_opcode(inst);
-	const SKDUint32 id = skd_ir_names_function(op) || op == SKD_IR_GLOBAL ? skd_ir_index(inst, 0) : 0;
-	if (skd_ir_names_function(op) && !skd_bitset_test(&reach->functions, id)) {
-		skd_bitset_mark(&reach->functions, id);
-		reach->work[reach->pending++] = id;
-	} else if (op == SKD_IR_GLOBAL) {
-		skd_bitset_mark(&reach->globals, id);
+static SKDBool skd_opt_dce_moves(const SKDOptReach* reach, const SKDIRSummary* summary) {
+	for (SKDLength i = 0; i < summary->count; i++) {
+		const SKDUint32 id = summary->names[i];
+		const SKDUint32* const ids = i < summary->calls ? reach->function_ids : reach->global_ids;
+		if (ids[id] != id) {
+			return true;
+		}
 	}
-	return true;
+	return false;
 }
 
 // Pack live items to the front and renumber them.
@@ -211,7 +200,6 @@ void skd_opt_globaldce(SKDIRModule* module, SKDLength* removed, SKDContext* ctx)
 	SKDOptReach reach;
 	const SKDAllocator* const allocator = &scratch->allocator;
 	skd_memory_fill(&reach, 0, sizeof reach);
-	reach.work = SKD_ALLOC_ARRAY(ctx, allocator, SKDUint32, n_functions, false);
 	reach.function_ids = SKD_ALLOC_ARRAY(ctx, allocator, SKDUint32, n_functions, true);
 	reach.global_ids = SKD_ALLOC_ARRAY(ctx, allocator, SKDUint32, n_globals, true);
 	skd_bitset_init(ctx, &reach.functions, allocator, n_functions);
@@ -224,7 +212,6 @@ void skd_opt_globaldce(SKDIRModule* module, SKDLength* removed, SKDContext* ctx)
 			continue;
 		}
 		skd_bitset_mark(&reach.functions, i);
-		reach.work[reach.pending++] = (SKDUint32)i;
 	}
 	for (SKDLength i = 0; i < n_globals; i++) {
 		const SKDIRGlobal* const global = skd_slice_load(module->globals, i);
@@ -234,12 +221,12 @@ void skd_opt_globaldce(SKDIRModule* module, SKDLength* removed, SKDContext* ctx)
 		}
 	}
 	for skd_slice_each(SKDIRFunction* const, elem, module->templates) {
-		skd_ir_visit(*elem, skd_ir_body(*elem), skd_opt_dce_reach, &reach);
+		const SKDIRSummary* const summary = skd_ir_summary(module, *elem, ctx);
+		for (SKDLength i = 0; i < summary->count; i++) {
+			skd_bitset_mark(i < summary->calls ? &reach.functions : &reach.globals, summary->names[i]);
+		}
 	}
-	while (reach.pending != 0) {
-		const SKDIRFunction* const fn = skd_slice_load(module->functions, reach.work[--reach.pending]);
-		skd_ir_visit(fn, skd_ir_body(fn), skd_opt_dce_reach, &reach);
-	}
+	skd_ir_reach(module, &reach.functions, &reach.globals, ctx);
 	SKDIRFunction** const fns = skd_slice_data(module->functions);
 	const SKDLength live_fns =
 		skd_opt_dce_compact(&reach.functions, reach.function_ids, fns, n_functions, removed);
@@ -249,9 +236,16 @@ void skd_opt_globaldce(SKDIRModule* module, SKDLength* removed, SKDContext* ctx)
 		skd_opt_dce_compact(&reach.globals, reach.global_ids, vars, n_globals, removed);
 	module->globals = skd_agg(SKDIRGlobals){ vars, live_vars };
 	const SKDIRFunctions lists[2] = { module->functions, module->templates };
+	if (live_fns == n_functions && live_vars == n_globals) {
+		skd_release_scratch(ctx, scratch);
+		return;
+	}
 	for (SKDLength i = 0; i < 2; i++) {
 		for skd_slice_each(SKDIRFunction* const, elem, lists[i]) {
-			skd_ir_visit(*elem, skd_ir_body(*elem), skd_opt_dce_renumber, &reach);
+			if (skd_opt_dce_moves(&reach, skd_ir_summary(module, *elem, ctx))) {
+				skd_ir_visit(*elem, skd_ir_body(*elem), skd_opt_dce_renumber, &reach);
+				skd_ir_edited(module, *elem);
+			}
 		}
 	}
 	skd_release_scratch(ctx, scratch);

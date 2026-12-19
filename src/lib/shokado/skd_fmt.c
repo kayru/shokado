@@ -124,10 +124,7 @@ static SKDBool skd_fmt_real(SKDStream* stream, const SKDAny* any, SKDUint8 kind)
 	// Rounding is to the precision of the target, or to fewer bits where the target is subnormal.
 	// No target is wider than the f64 the value comes from, so the result is either normalized or
 	// at the smallest exponent.
-	SKDSint32 shift = -format->precision;
-	for (SKDUint64 rest = mantissa; rest != 0; rest >>= 1) {
-		shift++;
-	}
+	SKDSint32 shift = (mantissa != 0 ? 64 - (SKDSint32)skd_clz(mantissa) : 0) - format->precision;
 	shift = SKD_MAX(shift, format->minimum - exponent);
 	if (shift >= 64) {
 		mantissa = 0;

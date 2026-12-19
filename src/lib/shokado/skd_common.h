@@ -75,8 +75,7 @@
 #define SKD_BOOLEAN _Bool
 #define SKD_STATIC_ASSERT(condition, name) _Static_assert(condition, #name)
 #define SKD_RESTRICT restrict
-#define false 0
-#define true 1
+#include <stdbool.h>
 #endif
 
 #if defined(__SIZE_TYPE__)
@@ -104,6 +103,24 @@
 #else
 #define SKD_NOINLINE
 #endif
+
+#if defined(SKD_COMPILER_CLANG)
+#define SKD_DEBUG_TRAP() __builtin_debugtrap()
+#elif defined(SKD_COMPILER_MSVC)
+#define SKD_DEBUG_TRAP() __debugbreak()
+#elif defined(SKD_COMPILER_GCC)
+#define SKD_DEBUG_TRAP() __builtin_trap()
+#else
+// Trap by writing to null. Not pretty but it'll do.
+#define SKD_DEBUG_TRAP() (void)(*(volatile int*)0 = 0)
+#endif
+
+#if defined(BENTO_DEBUG)
+#define SKD_ASSERT(condition) ((condition) ? (void)0 : SKD_DEBUG_TRAP())
+#else
+#define SKD_ASSERT(condition) ((void)0)
+#endif
+
 #define SKD_COUNTOF(array) (sizeof (array) / sizeof *(array))
 #define SKD_ALIGN(value, align) ((value) + ((~(value) + 1) & ((align) - 1)))
 #define SKD_MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -135,6 +152,7 @@ typedef struct SKDAllocator   SKDAllocator;
 typedef struct SKDDiagnostic  SKDDiagnostic;
 typedef struct SKDLines       SKDLines;
 typedef struct SKDContext     SKDContext;
+typedef struct SKDStack       SKDStack;
 typedef struct SKDVersion     SKDVersion;
 typedef struct SKDVecHeader   SKDVecHeader;
 typedef struct SKDBitset      SKDBitset;
@@ -196,6 +214,9 @@ typedef SKDUint32          SKDLocation;
 #define skd_array_store(array, index, value) (*skd_array_addr(array, index) = (value))
 #define skd_array_pop(array) ((array).buffer[--(array).length])
 #define skd_array_resize(dst, size) ((dst).length = (size))
+
+#define SKDClosure(Fn)      struct { Fn fn; void* udata; }
+#define SKDConstClosure(Fn) struct { Fn fn; const void* udata; }
 
 typedef SKDSlice(SKDUint8) SKDString;
 typedef SKDSlice(SKDUint8) SKDBytes;
@@ -459,7 +480,8 @@ SKD_INLINE SKDBool skd_string_ends(SKDString string, SKDString suffix) {
 }
 
 SKD_API SKDBool skd_string_fold_equal(SKDString lhs, SKDString rhs);
-SKD_API SKDLength skd_string_search(const SKDString* strings, SKDLength count, SKDString name);
+SKD_API SKDLength skd_string_search(const SKDString* strings, SKDLength count, SKDLength stride,
+                                    SKDString name);
 SKD_API SKDBool skd_string_qualify(SKDContext* ctx, const SKDAllocator* allocator, SKDString module,
                                    SKDString name, SKDString* qualified);
 SKD_API SKDBool skd_string_find(SKDString string, SKDString needle, SKDLength* index);
@@ -480,6 +502,7 @@ SKD_API void skd_lines_find(const SKDLines* lines, SKDLength offset, SKDUint32* 
 SKD_API SKDDiagnostic skd_diagnostic_make(SKDStatus status, SKDString file, const SKDLines* lines,
                                           SKDOffset offset);
 SKD_API SKDDiagnostic skd_diagnostic_bare(SKDStatus status);
+SKD_API SKDDiagnostic skd_diagnostic_locate_none(const void* udata, SKDLocation at);
 
 typedef SKDSint32 (*SKDCompare)(const void* udata, const void* a, const void* b);
 
@@ -512,6 +535,7 @@ SKD_API void skd_bitset_clear_range(SKDBitset* bitset, SKDLength first, SKDLengt
 SKD_API void skd_bitset_copy_range(SKDBitset* bitset, SKDLength to, SKDLength from,
                                    SKDLength count);
 SKD_API SKDBool skd_bitset_test_range(const SKDBitset* bitset, SKDLength first, SKDLength count);
+SKD_API void skd_bitset_join(SKDBitset* bitset, const SKDBitset* other);
 
 SKD_API void skd_bigint_set(SKDBigint* big, SKDUint64 value, SKDLength shift);
 SKD_API SKDBigint* skd_bigint_mul(SKDBigint* big, SKDUint32 factor, SKDUint32 carry);
@@ -544,6 +568,17 @@ SKD_INLINE SKDUint32 skd_ctz(SKDUint64 value) {
 #endif
 }
 
+SKD_INLINE SKDUint32 skd_popcount(SKDUint64 value) {
+#if defined(SKD_COMPILER_GCC) || defined(SKD_COMPILER_CLANG)
+	return (SKDUint32)__builtin_popcountll(value);
+#else
+	value -= value >> 1 & 0x5555555555555555ull;
+	value = (value & 0x3333333333333333ull) + (value >> 2 & 0x3333333333333333ull);
+	value = (value + (value >> 4)) & 0x0f0f0f0f0f0f0f0full;
+	return (SKDUint32)(value * 0x0101010101010101ull >> 56);
+#endif
+}
+
 SKD_INLINE SKDUint32 skd_clz(SKDUint64 value) {
 #if defined(SKD_COMPILER_GCC) || defined(SKD_COMPILER_CLANG)
 	return (SKDUint32)__builtin_clzll(value);
@@ -569,6 +604,9 @@ SKD_INLINE SKDUint64 skd_brev(SKDUint64 x, SKDUint32 bits) {
 	return (x >> 32 | x << 32) >> (64 - bits);
 }
 
+SKD_INLINE SKDLength skd_bitset_length(const SKDBitset* bitset) {
+	return bitset->size;
+}
 SKD_INLINE SKDBitsetWord skd_bitset_bit(SKDLength idx) {
 	return (SKDBitsetWord)1 << (idx & (SKD_BITSET_BITS - 1));
 }

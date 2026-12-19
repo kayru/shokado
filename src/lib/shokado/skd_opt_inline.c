@@ -131,7 +131,7 @@ static SKDIRSlot skd_opt_inline_clone(SKDOptInline* in, SKDIRSlot from, SKDOptTa
 	const SKDUint32 n_operands = (SKDUint32)skd_slice_length(skd_ir_operands(inst));
 	const SKDUint32 n_blocks = skd_ir_opcode_blocks(opcode);
 	const SKDIRValue first = in->map[result].word;
-	SKDIROperand operands[SKD_IR_LIMIT];
+	SKDIROperand* const operands = skd_alloca_array(&in->pass.stack, SKDIROperand, n_operands);
 	for (SKDUint32 i = 0; i < n_operands - n_blocks; i++) {
 		operands[i] = skd_opt_inline_map(in, inst, i);
 	}
@@ -163,7 +163,7 @@ static void skd_opt_inline_loop(SKDOptInline* in, const SKDIRBlock* from, SKDLen
 	const SKDUint32 n_results = in->n_results;
 	const SKDBool falls = skd_ir_falls_through(in->callee, source.inst);
 	SKDOptTarget inner = { body->breaks, skd_vec_length(in->edges) };
-	SKDIROperand operands[SKD_IR_LIMIT];
+	SKDIROperand* const operands = skd_alloca_array(&pass->stack, SKDIROperand, SKD_IR_LIMIT);
 	const SKDIRSlot clone = skd_opt_inline_clone(in, source, &inner);
 	skd_vec_push(ctx, *out, clone);
 	const SKDUint32 n_edges = (SKDUint32)inner.edge;
@@ -296,7 +296,7 @@ static SKDBool skd_opt_inline_is_allowed(const SKDOptInline* in, const SKDIRFunc
 	} else if (in->always_only && callee->inlining != SKD_IR_INLINE_ALWAYS) {
 		return false;
 	}
-	return !in->has_const_ops || !callee->symbol.type->as.signature.constant;
+	return !in->has_const_ops || !skd_type_is_const_fn(callee->symbol.type);
 }
 
 static SKDBool skd_opt_inline_is_straight(const SKDIRFunction* callee, const SKDOptCallee* info,
@@ -339,7 +339,7 @@ static SKDBool skd_opt_inline_site(SKDOptInline* in, SKDIRSlot call, const SKDIR
 	const SKDBool ends = skd_ir_opcode(last) == SKD_IR_RETURN;
 	const SKDBool straight = skd_opt_inline_is_straight(callee, info, block);
 	const SKDUint64 left = always ? in->ceiling : in->units_left;
-	if (!info->fits || info->units > left || in->depth + info->depth + !straight > SKD_IR_DEPTH) {
+	if (!info->fits || info->units > left || in->depth + info->depth + !straight > SKD_DEPTH) {
 		skd_vec_push(ctx, *out, call);
 		return false;
 	} else if (skd_vec_length(in->map) < skd_slice_length(callee->values)) {
@@ -374,7 +374,7 @@ static SKDBool skd_opt_inline_site(SKDOptInline* in, SKDIRSlot call, const SKDIR
 	} else {
 		// x = f(a), with f(p) { B } -> loop { B, with p -> a and return v -> break }; x = phi(v, ...)
 		SKDOptTarget target = { 0, skd_vec_length(in->edges) };
-		SKDIROperand operands[SKD_IR_LIMIT];
+		SKDIROperand* const operands = skd_alloca_array(&pass->stack, SKDIROperand, SKD_IR_LIMIT);
 		const SKDIROperand inner = skd_ir_literal(skd_opt_inline_block(in, body, &target, true));
 		const SKDIRSlot loop =
 			skd_ir_pass_new_inst(pass, SKD_IR_LOOP, SKD_IR_SCOPE_DISPATCH, 0, &inner, 1, in->location);
@@ -452,7 +452,8 @@ static void skd_opt_inline_function(SKDIRPass* pass) {
 	pass->loop = SKD_NULLPTR;
 	pass->exits = skd_agg(SKDIRInsts){ SKD_NULLPTR, 0 };
 	in->depth = 0;
-	in->has_const_ops = skd_ir_has_const_ops(pass->function);
+	in->has_const_ops = (skd_ir_summary(pass->module, pass->function, pass->ctx)->flags
+	                     & SKD_IR_SUMMARY_CONST_OPS) != 0;
 	skd_vec_clear(in->allocas);
 	skd_ir_pass_each_block(pass, body, skd_opt_inline_walk);
 	if (skd_vec_length(in->allocas) == 0) {
@@ -468,18 +469,15 @@ static void skd_opt_inline_module(SKDIRModule* module, SKDLength* inlined, SKDBo
                                   SKDContext* ctx)
 {
 	const SKDIRFunctions functions = module->functions;
-	const SKDType boolean = skd_type_scalar(SKD_SCALAR_KIND_BOOL, 32);
 	const SKDLength n_callees = skd_slice_length(functions) + 1;
-	SKDOptCallee module_info;
 	SKDOptInline in;
 	skd_memory_fill(&in, 0, sizeof in);
-	skd_memory_fill(&module_info, 0, sizeof module_info);
 	in.ceiling = SKD_OPT_INLINE_CEILING;
 	in.always_only = always_only;
 	skd_ir_pass_init(&in.pass, module, ctx);
-	const SKDAllocator* const allocator = &in.pass.arena->allocator;
+	const SKDAllocator* const allocator = &in.pass.stack.arena->allocator;
 	in.callees = SKD_ALLOC_ARRAY(ctx, allocator, SKDOptCallee, n_callees, true);
-	skd_type_intern(&module->types, ctx, boolean, &in.boolean);
+	in.boolean = &SKD_TYPE_B32;
 	in.map = skd_acquire_scratch_vec(in.pass.ctx, SKDIROperand, 64);
 	in.edges = skd_acquire_scratch_vec(in.pass.ctx, SKDIROperand, 64);
 	in.undefs = skd_acquire_scratch_vec(in.pass.ctx, SKDIRSlot, 8);
@@ -487,13 +485,13 @@ static void skd_opt_inline_module(SKDIRModule* module, SKDLength* inlined, SKDBo
 	in.allocas = skd_acquire_scratch_vec(in.pass.ctx, SKDIRSlot, 8);
 	skd_ir_pass_effects(&in.pass);
 	const SKDIRFunctions lists[2] = { functions, module->templates };
+	SKDUint64 units = 0;
 	for (SKDLength i = 0; i < 2; i++) {
 		for skd_slice_each(SKDIRFunction* const, elem, lists[i]) {
-			const SKDIRBlock* const body = skd_ir_body(*elem);
-			skd_opt_inline_measure(module, *elem, &module_info, body, 0, 0, &module_info.n_edges);
+			units += skd_ir_summary(module, *elem, ctx)->units;
 		}
 	}
-	in.units_left = (SKDUint64)module_info.units * SKD_OPT_INLINE_GROWTH + SKD_OPT_INLINE_BASE;
+	in.units_left = units * SKD_OPT_INLINE_GROWTH + SKD_OPT_INLINE_BASE;
 	// Order functions with callees first, as every callee has to be final by the time it is cloned.
 	for skd_slice_enumerate(i, functions) {
 		SKDIRFunction* const fn = skd_slice_load(functions, in.pass.order[i]);

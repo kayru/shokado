@@ -7,6 +7,10 @@
 
 SKD(NONE,                "",                                              0, "",                                     1,    0,   "GLSL.std.450")
 SKD(EXPLICIT_TYPES,      "GL_EXT_shader_explicit_arithmetic_types",       0, "",                                     1,    0,   "")
+SKD(INT64,               "GL_ARB_gpu_shader_int64",                       0, "",                                     1,    0,   "")
+SKD(NV_SHADER5,          "GL_NV_gpu_shader5",                             0, "",                                     1,    0,   "")
+SKD(AMD_INT16,           "GL_AMD_gpu_shader_int16",                       0, "",                                     1,    0,   "")
+SKD(AMD_HALF_FLOAT,      "GL_AMD_gpu_shader_half_float",                  0, "",                                     1,    0,   "")
 SKD(SUBGROUP,            "GL_KHR_shader_subgroup_basic",                  0, "",                                     61,   0,   "")
 SKD(BINDLESS,            "GL_ARB_bindless_texture",                       0, "SPV_NV_bindless_texture",              5390, 0,   "")
 SKD(SPARSE,              "GL_ARB_sparse_texture2",                        0, "",                                     41,   0,   "")
@@ -29,6 +33,8 @@ SKD(UNIFORM16,           "",                                              0, "SP
 SKD(INPUT_OUTPUT16,      "",                                              0, "SPV_KHR_16bit_storage",                4436, 130, "")
 SKD(STORAGE8,            "",                                              0, "SPV_KHR_8bit_storage",                 4448, 150, "")
 SKD(UNIFORM8,            "",                                              0, "SPV_KHR_8bit_storage",                 4449, 150, "")
+SKD(PUSH_CONSTANT16,     "",                                              0, "SPV_KHR_16bit_storage",                4435, 130, "")
+SKD(PUSH_CONSTANT8,      "",                                              0, "SPV_KHR_8bit_storage",                 4450, 150, "")
 SKD(STORAGE_CLASS,       "",                                              0, "SPV_KHR_storage_buffer_storage_class", 1,    130, "")
 SKD(DESCRIPTOR_HEAP,     "",                                              0, "SPV_EXT_descriptor_heap",              5128, 0,   "")
 SKD(UNTYPED_POINTERS,    "",                                              0, "SPV_KHR_untyped_pointers",             4473, 0,   "")
@@ -63,6 +69,9 @@ SKD(CLIP_DISTANCE,       "GL_EXT_clip_cull_distance",                     1, "",
 SKD(CULL_DISTANCE,       "GL_EXT_clip_cull_distance",                     1, "",                                     33,   0,   "")
 SKD(SAMPLE_RATE,         "GL_OES_sample_variables",                       1, "",                                     35,   0,   "")
 SKD(SAMPLE_MASK,         "GL_OES_sample_variables",                       1, "",                                     1,    0,   "")
+SKD(SAMPLE_INTERPOLATE,  "GL_OES_shader_multisample_interpolation",       1, "",                                     35,   0,   "")
 SKD(CONSERVATIVE_DEPTH,  "GL_EXT_conservative_depth",                     1, "",                                     1,    0,   "")
+SKD(REPLICATED,          "",                                              0, "SPV_EXT_replicated_composites",        6024, 0,   "")
+SKD(CONSTANT_DATA,       "",                                              0, "SPV_KHR_constant_data",                5146, 0,   "")
 
 #undef SKD

@@ -48,8 +48,8 @@ SKDStatus skd_file_open(const SKDFilesystem* filesystem, SKDString path, SKDFile
 	return filesystem->open(filesystem->udata, path, mode, file);
 }
 
-void skd_file_close(const SKDFilesystem* filesystem, SKDFile* file) {
-	filesystem->close(filesystem->udata, file);
+SKDStatus skd_file_close(const SKDFilesystem* filesystem, SKDFile* file) {
+	return filesystem->close(filesystem->udata, file);
 }
 
 SKDBool skd_file_query(const SKDFilesystem* filesystem, SKDFile* file, SKDUint64* length) {
@@ -77,6 +77,7 @@ SKDStatus skd_file_load(SKDContext* ctx, const SKDFilesystem* filesystem, SKDStr
 	SKDLength length = 0;
 	SKDUint64 transferred = 0;
 	SKDUint8* grown = SKD_NULLPTR;
+	SKDStatus closed = SKD_STATUS_OK;
 	*contents = skd_string_make(SKD_NULLPTR, 0);
 	if (status != SKD_STATUS_OK) {
 		return status;
@@ -124,8 +125,8 @@ SKDStatus skd_file_load(SKDContext* ctx, const SKDFilesystem* filesystem, SKDStr
 L_free:
 	skd_free(allocator, data, capacity, 16);
 L_close:
-	skd_file_close(filesystem, file);
-	return status;
+	closed = skd_file_close(filesystem, file);
+	return status == SKD_STATUS_OK ? closed : status;
 }
 
 SKDStatus skd_file_abspath(const SKDFilesystem* filesystem, SKDString path,

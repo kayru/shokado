@@ -31,6 +31,13 @@ struct VertexIn { [[attribute(0)]] p: f32x4, }
 struct VertexOut { [[position]] p: f32x4, }
 struct Depth { [[depth(.Greater, .Less)]] d: f32, } // error: 'depth' requires 0 to 1 arguments, not 2
 struct Sideways { [[depth(.Sideways)]] d: f32, } // error: 'Depth' has no enumerator 'Sideways'
+struct Steady { [[location(0), interpolate(.Flat, .Sample)]] id: u32, } // error: '.Flat' cannot be used with '.Sample'
+struct Edged { [[location(0), interpolate(.Smooth, .Edge)]] p: f32, } // error: 'Sampling' has no enumerator 'Edge'
+struct Centered { [[location(0), interpolate(.Centroid)]] p: f32, } // error: 'Interpolate' has no enumerator 'Centroid'
+struct Thrice { [[location(0), interpolate(.Smooth, .Sample, .Sample)]] p: f32, } // error: 'interpolate' requires 1 to 2 arguments, not 3
+
+[[stage(.Fragment)]]
+fn steady(fs: Steady) -> Shaded { return { f32x4 { fs.id as f32, 0, 0, 1 } }; }
 struct Grid { [[dispatch_thread_id]] id: u32x3, } // error: unknown attribute 'dispatch_thread_id'
 struct Lanes { [[lane_id]] lane: u32, } // error: unknown attribute 'lane_id'
 
@@ -99,12 +106,13 @@ fn typed() {}
 
 [[intrinsic(999)]] const fn bogus() -> u32; // error: 999 is not a value of 'Intrinsic'
 [[opcode(99999)]] fn wrong(x: u32) -> u32; // error: 99999 is not a value of 'Opcode'
-[[opcode(242)]] fn unfenced() -> u32; // error: opcode 242 requires 2 parameters, not 0
+[[opcode(242)]] fn unfenced() -> u32; // error: opcode 242 requires 2 operands, not 0
 [[opcode(2)]] fn unadded(x: u32, y: u32); // error: opcode 2 returns 1 value, not 0
 [[opcode(2)]] fn paired(x: u32, y: u32) -> (u32, u32); // error: opcode 2 returns 1 value, not 2
-[[opcode(205)]] fn converted(x: u32, y: u32) -> f32; // error: opcode 205 requires 1 parameter, not 2
-[[opcode(225)]] fn gathered(x: u32) -> u32; // error: opcode 225 requires 3 parameters, not 1
-[[opcode(279)]] fn summed(x: u32) -> u32; // error: opcode 279 requires 2 to 3 parameters, not 1
+[[opcode(205)]] fn converted(x: u32, y: u32) -> f32; // error: opcode 205 requires 2 operands, not 3
+[[opcode(225)]] fn gathered(x: u32) -> u32; // error: opcode 225 requires 4 to 5 operands, not 2
+[[opcode(279)]] fn summed(x: u32) -> u32; // error: opcode 279 requires 2 to 3 operands, not 1
+[[opcode(311)]] fn jumped(x: u32); // error: opcode 311 cannot be declared
 
 [[stage(.Compute), workgroup_size(1)]]
 fn uses() {
@@ -129,3 +137,21 @@ fn spread_wide() {}
 fn spread_real() {}
 
 struct SpreadOut { [[color(...PAIR)]] c: f32x4, } // error: 2 is not a value of 'ColorIndex'
+
+struct PlainFormat {
+	[[format(.RGBA, .F16)]] x: f32, // error: 'format' is only allowed on an 'image' binding
+}
+
+struct BadFormats {
+	[[texture(0), format(.RGBA, .F16)]]     t: [texture; 2]f32, // error: 'format' is only allowed on an 'image' binding
+	[[image(0), format(.RGBA)]]             a: [image; 2]f32,   // error: '.RGBA' requires a component format
+	[[image(1), format(.RGB10A2, .UNORM8)]] b: [image; 2]f32,   // error: '.RGB10A2' does not take a component format
+	[[image(2), format(.NONE, .F32)]]       c: [image; 2]f32,   // error: '.NONE' does not take a component format
+	[[image(3), format(.R11G11B10)]]        d: [image; 2]u32,   // error: this format does not fit '[image; 2]u32'
+	[[image(4), format(.RGB10A2)]]          e: [image; 2]i32,   // error: this format does not fit '[image; 2]i32'
+	[[image(5), format(.RGBA, .F16)]]       f: [image; 2]u32,   // error: this format does not fit '[image; 2]u32'
+	[[image(6), format(.RGBA, .U8)]]        g: [image; 2]f32,   // error: this format does not fit '[image; 2]f32'
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn bad_formats(cs: BadFormats) {}

@@ -13,10 +13,11 @@ static const SKDType* skd_context_type(const void* data, SKDUint32 tag) {
 }
 
 static void skd_context_display(SKDStream* stream, const void* data, SKDUint32 tag) {
-	const SKDBool has_value = tag == SKD_TAG_ARG && skd_arg_known(**(const SKDArg* const*)data);
+	const SKDBool has_value = tag == SKD_TAG_ARG && skd_arg_has_value(**(const SKDArg* const*)data);
 	const SKDType* const type = has_value ? SKD_NULLPTR : skd_context_type(data, tag);
 	if (type && type->kind == SKD_TYPE_KIND_PARAM && !skd_type_is_const_param(type)) {
-		skd_fmt(stream, "{}: {}", type->as.param.name, skd_type_bound_name(type->as.param.bound));
+		const SKDTypeParam* const param = skd_type_as_param(type);
+		skd_fmt(stream, "{}: {}", param->name, skd_type_bound_name((SKDBound)param->bound));
 	} else {
 		skd_stream_display(stream, data, tag);
 	}
@@ -40,19 +41,19 @@ void skd_profile_begin(SKDContext* ctx, SKDString name) {
 		return;
 	}
 	const SKDSpan span = { name, clock->now(clock->udata), 0 };
-	if (ctx->spans || skd_vec_new(ctx, ctx->spans, ctx->system->allocator, 64)) {
+	const SKDAllocator* const allocator = ctx->system->allocator;
+	if ((ctx->spans || skd_vec_new(ctx, ctx->spans, allocator, 64))
+	 && (ctx->open || skd_vec_new(ctx, ctx->open, allocator, 16)))
+	{
+		skd_vec_push(ctx, ctx->open, (SKDUint32)skd_vec_length(ctx->spans));
 		skd_vec_push(ctx, ctx->spans, span);
 	}
 }
 
 SKDStatus skd_profile_end(SKDContext* ctx, SKDStatus status) {
 	const SKDClock* const clock = ctx->system->clock;
-	SKDLength at = skd_vec_length(ctx->spans);
-	while (at != 0 && ctx->spans[at - 1].end != 0) {
-		at--;
-	}
-	if (at != 0) {
-		ctx->spans[at - 1].end = clock->now(clock->udata);
+	if (skd_vec_length(ctx->open) != 0) {
+		ctx->spans[skd_vec_pop(ctx->open)].end = clock->now(clock->udata);
 	}
 	return status;
 }
@@ -91,13 +92,30 @@ void skd_report_(SKDContext* ctx, SKDDiagnostic diag, SKDString format, const SK
 	skd_buffer_stream_reset(message);
 }
 
-SKDStatus skd_context_execute(SKDContext* ctx, void (*fn)(void* udata), void* udata) {
+typedef struct SKDContextFrame SKDContextFrame;
+
+struct SKDContextFrame {
+	SKDContext* ctx;
+	SKDExecute  fn;
+	void*       udata;
+};
+
+// The stack is acquired inside the execute, where running out of memory raises.
+static void skd_context_run(void* udata) {
+	const SKDContextFrame* const frame = (const SKDContextFrame*)udata;
+	SKDStack stack = { frame->ctx, skd_acquire_scratch(frame->ctx) };
+	frame->fn(&stack, frame->udata);
+	skd_release_scratch(frame->ctx, stack.arena);
+}
+
+SKDStatus skd_context_execute(SKDContext* ctx, SKDExecute fn, void* udata) {
 	SKDExcept* const outer = ctx->env;
 	SKDArena* const acquired = ctx->acquired;
-	const SKDLength n_spans = skd_vec_length(ctx->spans);
+	const SKDLength n_open = skd_vec_length(ctx->open);
+	SKDContextFrame frame = { ctx, fn, udata };
 	SKDExcept env;
 	ctx->env = &env;
-	const SKDBool returned = skd_except_execute(ctx, &env, fn, udata);
+	const SKDBool returned = skd_except_execute(ctx, &env, skd_context_run, &frame);
 	ctx->env = outer;
 	if (returned) {
 		return SKD_STATUS_OK;
@@ -106,11 +124,8 @@ SKDStatus skd_context_execute(SKDContext* ctx, void (*fn)(void* udata), void* ud
 	while (ctx->acquired != acquired) {
 		skd_release_scratch(ctx, ctx->acquired);
 	}
-	for (SKDLength n = skd_vec_length(ctx->spans), i = n_spans; i < n; i++) {
-		SKDSpan* const span = &ctx->spans[i];
-		if (span->end == 0) {
-			span->end = clock->now(clock->udata);
-		}
+	while (skd_vec_length(ctx->open) > n_open) {
+		ctx->spans[skd_vec_pop(ctx->open)].end = clock->now(clock->udata);
 	}
 	skd_raise(ctx, ctx->raised);
 	return ctx->raised;
@@ -265,6 +280,7 @@ static void skd_context_free_all(SKDContext* ctx, SKDArena* list) {
 SKDBool skd_context_fini(SKDContext* ctx) {
 	const SKDBool released = !ctx->acquired;
 	skd_vec_delete(ctx->spans);
+	skd_vec_delete(ctx->open);
 	skd_buffer_stream_fini(&ctx->message);
 	skd_context_free_all(ctx, ctx->acquired);
 	skd_context_free_all(ctx, ctx->free);

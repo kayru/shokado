@@ -45,7 +45,7 @@ fn pick() -> u32 {
 	return v[[array; 2]u32 { 0, 1 }[1]];
 }
 
-fn spaced(g: Grad! [2]) -> f32 { return 1.0; } // error: expected ',' or ')' but found '!'
+fn spaced(g: Grad! [2]) -> f32 { return 1.0; } // error: expected ',' or ')' but found '!' // error: undeclared type 'Grad'
 
 fn after(x: f32, self: f32) -> f32 { return x; } // error: 'self' can only be the first parameter
 

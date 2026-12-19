@@ -1,5 +1,4 @@
 #include "bto_host.h"
-#include "bto_sema.h"
 
 #define LSP_MAX_DEPTH          64
 #define LSP_MAX_CONTENT_LENGTH ((SKDLength)64 << 20)
@@ -12,12 +11,13 @@ struct Document {
 	SKDString uri;
 	SKDString path;
 	SKDString text;
+	SKDLines  lines; // where each line of the text starts, line 0 at 0 for the client
 	Check*    check;
 };
 
 struct Server {
 	SKDAllocator     heap;
-	SKDVec(Document) documents; // backed by Server::heap, strings and check of each document included
+	SKDVec(Document) documents; // backed by Server::heap, strings, lines, and check of each document included
 	SKDString        paths[HOST_LIMIT];
 	SKDLength        n_paths;
 	SKDBool          shutdown;
@@ -27,8 +27,6 @@ struct Check {
 	Host            host;
 	HostImports     imports;
 	BTOAST          ast;
-	BTOParser       parser;
-	SKDIRModule     module;
 	const Document* document;
 	SKDStream*      out;
 	SKDLength       n_diagnostics;
@@ -254,30 +252,27 @@ static SKDString lsp_receive(SKDArena* arena) {
 	return skd_string_make(SKD_NULLPTR, 0);
 }
 
-static void lsp_print_position(SKDStream* out, SKDString text, SKDLength offset) {
-	SKDUint64 line = 0;
+static void lsp_print_position(SKDStream* out, const Document* document, SKDLength offset) {
+	const SKDString text = document->text;
+	SKDUint32 line = 0;
+	SKDUint32 column = 0;
 	SKDUint64 character = 0;
-	SKDLength start = 0;
 	offset = SKD_MIN(offset, skd_string_length(text));
-	for (SKDLength i = 0; i < offset; i++) {
-		const SKDUint8 c = skd_slice_load(text, i);
-		if (c == '\n' || (c == '\r' && skd_string_at(text, i + 1) != '\n')) {
-			line++;
-			start = i + 1;
-		}
-	}
-	for (SKDLength i = start; i < offset; i++) {
+	skd_lines_find(&document->lines, offset, &line, &column);
+	for (SKDLength i = offset + 1 - column; i < offset; i++) {
 		const SKDUint8 c = skd_slice_load(text, i);
 		character += ((c & 0xc0) != 0x80) + (c >= 0xf0);
 	}
-	skd_fmt(out, "{{\"line\":{},\"character\":{}}}", line, character);
+	skd_fmt(out, "{{\"line\":{},\"character\":{}}}", (SKDUint64)line - 1, character);
 }
 
-static void lsp_print_range(SKDStream* out, SKDString text, SKDLength start, SKDLength end) {
+static void lsp_print_range(SKDStream* out, const Document* document, SKDLength start,
+                            SKDLength end)
+{
 	skd_stream_print(out, SKD_STRING("{\"start\":"));
-	lsp_print_position(out, text, start);
+	lsp_print_position(out, document, start);
 	skd_stream_print(out, SKD_STRING(",\"end\":"));
-	lsp_print_position(out, text, end);
+	lsp_print_position(out, document, end);
 	skd_stream_print_char(out, '}');
 }
 
@@ -287,13 +282,15 @@ static SKDBool lsp_named(SKDString text, const BTOASTNode* node) {
 	    && skd_slice_end(name) <= skd_slice_end(text);
 }
 
-static void lsp_print_name_range(SKDStream* out, SKDString text, const BTOASTNode* node) {
+static void lsp_print_name_range(SKDStream* out, const Document* document, const BTOASTNode* node) {
+	const SKDString text = document->text;
 	const SKDString name = bto_ast_text(node);
 	const SKDBool named = lsp_named(text, node);
 	const SKDLength start = named
 		? (SKDLength)(skd_slice_data(name) - skd_slice_data(text))
 		: node->location[0];
-	lsp_print_range(out, text, start, named ? start + skd_string_length(name) : node->location[1]);
+	const SKDLength end = named ? start + skd_string_length(name) : node->location[1];
+	lsp_print_range(out, document, start, end);
 }
 
 static const SKDUint8 LSP_SEVERITIES[] = {
@@ -316,7 +313,7 @@ static void lsp_display(void* udata, const SKDDiagnostic* diagnostic) {
 	end += end == offset && end < skd_string_length(text) && !skd_char_is_break(c);
 	skd_stream_print(out, check->n_diagnostics++ ? SKD_STRING(",") : SKD_STRING(""));
 	skd_stream_print(out, SKD_STRING("{\"range\":"));
-	lsp_print_range(out, text, offset, here ? end : 0);
+	lsp_print_range(out, check->document, offset, here ? end : 0);
 	skd_fmt(out, ",\"severity\":{},\"source\":\"bento\",\"message\":",
 		LSP_SEVERITIES[diagnostic->kind]);
 	if (here || skd_string_length(diagnostic->file) == 0) {
@@ -348,21 +345,11 @@ static void lsp_check_init(Check* check, const Server* server, const Document* d
 	for (SKDLength n = server->n_paths, i = 0; i < n; i++) {
 		host_add_search_path(&check->imports, server->paths[i]);
 	}
-	SKDContext* const ctx = &check->host.context;
-	bto_ast_init(&check->ast, ctx);
-	skd_ir_module_init(&check->module, ctx);
-	bto_parse_init(&check->parser, &check->ast);
-	bto_parse(&check->parser, document->path, document->text, ctx);
-	if (check->ast.root
-	 && host_read_imports(&check->host, &check->imports, &check->ast) == SKD_STATUS_OK)
-	{
-		const SKDIRModules given = { check->imports.given, check->imports.n_modules };
-		bto_sema(&check->ast, given, &check->module, SKD_NULLPTR, ctx);
-	}
+	check->host.file = document->path;
+	host_parse(&check->host, &check->imports, document->text, &check->ast, SKD_NULLPTR);
 }
 
 static void lsp_check_fini(Check* check) {
-	skd_ir_module_fini(&check->module);
 	bto_ast_fini(&check->ast);
 	host_imports_fini(&check->imports);
 	host_fini(&check->host);
@@ -413,7 +400,7 @@ static void lsp_print_hover(const Server* server, const Document* document, cons
 {
 	const BTOASTNode* const target = node ? lsp_target(node) : SKD_NULLPTR;
 	const BTOASTNode* const decl = !target && node && lsp_declares(node) ? node : target;
-	if (!node || (!node->resolved && !decl)) {
+	if (!node || (node->resolved->kind == SKD_TYPE_KIND_POISON && !decl)) {
 		skd_stream_print(out, SKD_STRING("null"));
 		return;
 	}
@@ -449,7 +436,7 @@ static void lsp_print_hover(const Server* server, const Document* document, cons
 	}
 	skd_buffer_stream_fini(&text);
 	skd_stream_print(out, SKD_STRING("},\"range\":"));
-	lsp_print_range(out, document->text, node->location[0], node->location[1]);
+	lsp_print_range(out, document, node->location[0], node->location[1]);
 	skd_stream_print_char(out, '}');
 }
 
@@ -467,7 +454,9 @@ static SKDUint32 lsp_symbol_kind(const BTOASTNode* node) {
 	}
 }
 
-static void lsp_print_symbols(SKDStream* out, SKDString text, BTOASTNodes nodes, SKDUint32 depth) {
+static void lsp_print_symbols(SKDStream* out, const Document* document, BTOASTNodes nodes,
+                              SKDUint32 depth)
+{
 	SKDBool first = true;
 	skd_stream_print_char(out, '[');
 	for skd_slice_each(BTOASTNode* const, elem, nodes) {
@@ -481,12 +470,12 @@ static void lsp_print_symbols(SKDStream* out, SKDString text, BTOASTNodes nodes,
 		first = false;
 		json_print_string(out, bto_ast_ref(node)->name);
 		skd_fmt(out, ",\"kind\":{},\"range\":", kind);
-		lsp_print_range(out, text, node->location[0], node->location[1]);
+		lsp_print_range(out, document, node->location[0], node->location[1]);
 		skd_stream_print(out, SKD_STRING(",\"selectionRange\":"));
-		lsp_print_name_range(out, text, node);
+		lsp_print_name_range(out, document, node);
 		if (owns && depth == 0) {
 			skd_stream_print(out, SKD_STRING(",\"children\":"));
-			lsp_print_symbols(out, text, bto_ast_children(node), depth + 1);
+			lsp_print_symbols(out, document, bto_ast_children(node), depth + 1);
 		}
 		skd_stream_print_char(out, '}');
 	}
@@ -507,11 +496,18 @@ static void lsp_free(Server* server, SKDString* string) {
 	*string = skd_string_make(SKD_NULLPTR, 0);
 }
 
+static void lsp_free_lines(Server* server, Document* document) {
+	const SKDLocations starts = document->lines.starts;
+	SKD_FREE_ARRAY(&server->heap, skd_slice_data(starts), SKDLocation, skd_slice_length(starts));
+	skd_memory_fill(&document->lines, 0, sizeof document->lines);
+}
+
 static void lsp_close(Server* server, Document* document) {
 	lsp_check_delete(server, document);
 	lsp_free(server, &document->uri);
 	lsp_free(server, &document->path);
 	lsp_free(server, &document->text);
+	lsp_free_lines(server, document);
 	*document = skd_vec_pop(server->documents);
 }
 
@@ -566,7 +562,11 @@ static void lsp_sync(Server* server, SKDString params, SKDString text, SKDArena*
 	}
 	lsp_check_delete(server, found);
 	lsp_free(server, &found->text);
-	if (skd_slice_clone(SKD_NULLPTR, &found->text, &server->heap, contents)) {
+	lsp_free_lines(server, found);
+	if (skd_slice_clone(SKD_NULLPTR, &found->text, &server->heap, contents)
+	 && skd_lines_init(SKD_NULLPTR, &found->lines, &server->heap, found->text))
+	{
+		skd_slice_store(found->lines.starts, 0, 0);
 		lsp_publish(server, found->uri, found);
 	} else {
 		lsp_close(server, found);
@@ -592,11 +592,8 @@ static void lsp_answer_request(const Server* server, SKDString method, SKDString
 		const SKDLength character = json_number(json_member(position, "character"));
 		const SKDLength length = skd_string_length(text);
 		const BTOASTNode* const root = document->check ? document->check->ast.root : SKD_NULLPTR;
-		SKDLength at = 0;
-		for (SKDLength seen = 0; seen < line && at < length; at++) {
-			const SKDUint8 c = skd_slice_load(text, at);
-			seen += c == '\n' || (c == '\r' && skd_string_at(text, at + 1) != '\n');
-		}
+		const SKDLocations starts = document->lines.starts;
+		SKDLength at = line < skd_slice_length(starts) ? skd_slice_load(starts, line) : length;
 		for (SKDLength units = 0; at < length && units < character; at++) {
 			const SKDUint8 c = skd_slice_load(text, at);
 			if (skd_char_is_break(c)) {
@@ -618,11 +615,11 @@ static void lsp_answer_request(const Server* server, SKDString method, SKDString
 				skd_stream_print(out, SKD_STRING("{\"uri\":"));
 				json_print_string(out, document->uri);
 				skd_stream_print(out, SKD_STRING(",\"range\":"));
-				lsp_print_name_range(out, text, target);
+				lsp_print_name_range(out, document, target);
 				skd_stream_print_char(out, '}');
 			}
 		} else if (root) {
-			lsp_print_symbols(out, text, bto_ast_children(root), 0);
+			lsp_print_symbols(out, document, bto_ast_children(root), 0);
 		} else {
 			skd_stream_print(out, SKD_STRING("[]"));
 		}
@@ -645,19 +642,34 @@ static void lsp_reply(const Server* server, SKDString id, SKDString result, SKDS
 	lsp_send(&reply);
 }
 
+static SKDBool lsp_search_path(SKDString name, SKDString value, void* target) {
+	Server* const server = (Server*)target;
+	if (skd_string_length(value) == 0) {
+		skd_fmt(host_stderr(), "{}: empty value\n", name);
+		return false;
+	} else if (server->n_paths == HOST_LIMIT - 1) {
+		skd_fmt(host_stderr(), "{}: too many search paths\n", name);
+		return false;
+	}
+	server->paths[server->n_paths++] = value;
+	return true;
+}
+
 int main(int argc, char** argv) {
 	const SKDString none = skd_string_make(SKD_NULLPTR, 0);
 	Server server;
 	SKDArena arena;
 	skd_memory_fill(&server, 0, sizeof server);
 	server.heap = host_heap();
-	for (int i = 1; i < argc; i++) {
-		const SKDBool search = skd_string_equal(host_string(argv[i]), SKD_STRING("-i"));
-		if (!search || i + 1 == argc || server.n_paths == HOST_LIMIT - 1) {
-			return host_print_usage(SKD_STRING("usage: bto-lsp [options]\n"
-				"  -i DIR\n"));
-		}
-		server.paths[server.n_paths++] = host_string(argv[++i]);
+	const HostOption opts[] = {
+		HOST_OPTION_CUSTOM("-i", "DIR", &server, lsp_search_path)
+	};
+	const HostCLI cli = {
+		SKD_STRING("bto-lsp"), SKD_STRING(""), opts, SKD_COUNTOF(opts), 0, 0,
+		SKD_NULLPTR, SKD_NULLPTR
+	};
+	if (!host_parse_options(&cli, argc, argv)) {
+		return 2;
 	}
 	if (!skd_vec_new(SKD_NULLPTR, server.documents, &server.heap, 4)) {
 		skd_stream_print(host_stderr(), SKD_STRING("out of memory\n"));

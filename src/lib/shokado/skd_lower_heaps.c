@@ -1,6 +1,7 @@
 #include "skd_gen.h"
 #include "skd_context.h"
 #include "skd_type.h"
+#include "skd_const.h"
 
 typedef struct SKDLowerHeaps   SKDLowerHeaps;
 typedef struct SKDLowerPointer SKDLowerPointer;
@@ -29,7 +30,7 @@ struct SKDLowerHeaps {
 	SKDUint8*               derives;
 	SKDUint8*               partly_stored;
 	SKDUint8*               lowered;
-	SKDLowerPlace*          places;
+	SKDIRSite*              sites;
 	SKDIROperand*           slots;
 	SKDLowerPointer*        pointers;
 	SKDVec(SKDLowerRemoval) removals;
@@ -37,14 +38,6 @@ struct SKDLowerHeaps {
 };
 
 static SKDBool skd_lower_heaps_derives(SKDLowerHeaps* heaps, SKDIRValue value);
-
-static const SKDIRInst* skd_lower_heaps_def(const SKDLowerHeaps* heaps, SKDIRValue value) {
-	return skd_slice_addr(heaps->pass.function->values, value)->def;
-}
-
-static const SKDType* skd_lower_heaps_type(const SKDLowerHeaps* heaps, SKDIRValue value) {
-	return skd_ir_value_type(heaps->pass.function, value);
-}
 
 static SKDBool skd_lower_heaps_derives_at(SKDLowerHeaps* heaps, const SKDIRInst* inst,
                                           SKDLength index)
@@ -54,9 +47,10 @@ static SKDBool skd_lower_heaps_derives_at(SKDLowerHeaps* heaps, const SKDIRInst*
 }
 
 static SKDBool skd_lower_heaps_decide(SKDLowerHeaps* heaps, SKDIRValue value) {
-	const SKDIRInst* const inst = skd_lower_heaps_def(heaps, value);
-	const SKDType* const type = skd_lower_heaps_type(heaps, value);
-	const SKDBool aggregate = !skd_type_is_handle(type) && skd_type_handles(skd_type_nonref(type));
+	const SKDIRInst* const inst = skd_ir_value_def(heaps->pass.function, value);
+	const SKDType* const type = skd_ir_value_type(heaps->pass.function, value);
+	const SKDBool aggregate = !skd_type_is_handle(type)
+	                       && skd_type_has_handles(skd_type_nonref(type));
 	const SKDIRGlobal* global = SKD_NULLPTR;
 	if (!inst) {
 		return false;
@@ -91,7 +85,7 @@ static SKDBool skd_lower_heaps_is_alloca_store(SKDLowerHeaps* heaps, const SKDIR
 	if (skd_ir_opcode(inst) != SKD_IR_STORE) {
 		return false;
 	}
-	const SKDIRInst* const root = skd_lower_heaps_def(heaps, skd_ir_index(inst, 0));
+	const SKDIRInst* const root = skd_ir_value_def(heaps->pass.function, skd_ir_index(inst, 0));
 	if (!root || skd_ir_opcode(root) != SKD_IR_ALLOCA) {
 		return false;
 	}
@@ -120,15 +114,12 @@ static SKDBool skd_lower_heaps_operands(SKDLowerHeaps* heaps, const SKDIRInst* i
 static void skd_lower_heaps_scan(SKDLowerHeaps* heaps) {
 	const SKDIRFunction* const fn = heaps->pass.function;
 	for skd_slice_each(SKDIRBlock* const, block, fn->blocks) {
-		for skd_slice_enumerate(j, (*block)->insts) {
-			const SKDIRInst* const inst = skd_slice_addr((*block)->insts, j)->inst;
-			const SKDIRValue result = skd_ir_result(inst);
+		for skd_slice_each(const SKDIRSlot, slot, (*block)->insts) {
+			const SKDIRInst* const inst = slot->inst;
 			const SKDIRValue root = skd_ir_opcode(inst) == SKD_IR_STORE
 				? skd_ir_handle_root(fn, skd_ir_index(inst, 0))
 				: SKD_IR_VALUE_NONE;
-			if (result != SKD_IR_VALUE_NONE) {
-				heaps->places[result] = skd_agg(SKDLowerPlace){ *block, j };
-			} else if (root != SKD_IR_VALUE_NONE && root != skd_ir_index(inst, 0)) {
+			if (root != SKD_IR_VALUE_NONE && root != skd_ir_index(inst, 0)) {
 				heaps->partly_stored[root] = 1;
 			}
 		}
@@ -168,18 +159,14 @@ static SKDIROperand skd_lower_heaps_index(SKDLowerHeaps* heaps, SKDLowerPlace at
                                           const SKDIRInst* inst, const SKDType* aggregate)
 {
 	SKDIROperand index = skd_ir_operand(inst, 1);
-	SKDUint64 offset = 0;
 	if (aggregate->kind == SKD_TYPE_KIND_STRUCT) {
-		for (SKDUint32 i = 0; i < index.word; i++) {
-			offset += skd_slice_load(aggregate->parts, i)->leaves;
-		}
-		return skd_ir_literal(offset);
+		return skd_ir_literal(skd_const_offset(aggregate, index.word));
 	}
-	const SKDUint64 stride = skd_type_elem(aggregate)->leaves;
+	const SKDUint64 stride = skd_type_leaves(skd_type_elem(aggregate));
 	if (index.literal) {
 		return skd_ir_literal(index.word * stride);
 	}
-	const SKDType* const from = skd_lower_heaps_type(heaps, index.word);
+	const SKDType* const from = skd_ir_value_type(heaps->pass.function, index.word);
 	if (from != &SKD_TYPE_U32) {
 		index = skd_lower_insert_cast(&heaps->pass, at, SKD_IR_CONVERT, &SKD_TYPE_U32, index, from);
 	}
@@ -191,8 +178,8 @@ static SKDIROperand skd_lower_heaps_index(SKDLowerHeaps* heaps, SKDLowerPlace at
 
 static SKDLowerPointer skd_lower_heaps_pointer(SKDLowerHeaps* heaps, SKDIRValue value) {
 	SKDIRPass* const pass = &heaps->pass;
-	const SKDIRInst* const inst = skd_lower_heaps_def(heaps, value);
-	const SKDLowerPlace at = heaps->places[value];
+	const SKDIRInst* const inst = skd_ir_value_def(heaps->pass.function, value);
+	const SKDLowerPlace at = skd_lower_site(heaps->sites, value);
 	const SKDLowerPlace after = { at.block, at.index + 1 };
 	const SKDIROperand base = skd_ir_value(value);
 	SKDLowerPointer pointer = { SKD_IR_VALUE_NONE, skd_ir_literal(0) };
@@ -203,11 +190,9 @@ static SKDLowerPointer skd_lower_heaps_pointer(SKDLowerHeaps* heaps, SKDIRValue 
 	if (opcode == SKD_IR_GLOBAL) {
 		pointer.offset = skd_lower_insert(pass, after, SKD_IR_SLOT, &SKD_TYPE_U32, &base, 1);
 	} else if (opcode == SKD_IR_ALLOCA) {
-		const SKDType* const reference =
-			skd_lower_intern_reference(pass, &SKD_TYPE_U32, SKD_SPACE_THREAD);
-		pointer.variable = skd_lower_insert(pass, at, SKD_IR_ALLOCA, reference, SKD_NULLPTR, 0).word;
+		pointer.variable = skd_lower_alloca(pass, at, &SKD_TYPE_U32);
 	} else {
-		const SKDType* const type = skd_lower_heaps_type(heaps, skd_ir_index(inst, 0));
+		const SKDType* const type = skd_ir_value_type(heaps->pass.function, skd_ir_index(inst, 0));
 		const SKDType* const aggregate = skd_type_nonref(type);
 		pointer = skd_lower_heaps_pointer(heaps, skd_ir_index(inst, 0));
 		const SKDIROperand offset = skd_lower_heaps_index(heaps, at, inst, aggregate);
@@ -220,9 +205,8 @@ static SKDLowerPointer skd_lower_heaps_pointer(SKDLowerHeaps* heaps, SKDIRValue 
 
 static SKDIROperand skd_lower_heaps_slot(SKDLowerHeaps* heaps, SKDIRValue value) {
 	SKDIRPass* const pass = &heaps->pass;
-	const SKDIRInst* const inst = skd_lower_heaps_def(heaps, value);
-	const SKDLowerPlace at = heaps->places[value];
-	SKDIROperand operands[SKD_IR_LIMIT];
+	const SKDIRInst* const inst = skd_ir_value_def(heaps->pass.function, value);
+	const SKDLowerPlace at = skd_lower_site(heaps->sites, value);
 	SKDIROperand slot = SKD_IR_NONE;
 	if (heaps->lowered[value]) {
 		return heaps->slots[value];
@@ -239,16 +223,18 @@ static SKDIROperand skd_lower_heaps_slot(SKDLowerHeaps* heaps, SKDIRValue value)
 	} else if (opcode == SKD_IR_EXTRACT) {
 		const SKDIRValue source = skd_ir_index(inst, 0);
 		const SKDIROperand base = skd_lower_heaps_slot(heaps, source);
-		const SKDType* const type = skd_lower_heaps_type(heaps, source);
+		const SKDType* const type = skd_ir_value_type(heaps->pass.function, source);
 		const SKDIROperand offset = skd_lower_heaps_index(heaps, at, inst, type);
 		slot = skd_lower_heaps_add(heaps, at, base, offset);
 	} else if (opcode == SKD_IR_SELECT) {
+		SKDIROperand operands[3];
 		operands[0] = skd_ir_operand(inst, 0);
 		operands[1] = skd_lower_heaps_slot(heaps, skd_ir_index(inst, 1));
 		operands[2] = skd_lower_heaps_slot(heaps, skd_ir_index(inst, 2));
 		slot = skd_lower_insert(pass, at, SKD_IR_SELECT, &SKD_TYPE_U32, operands, 3);
 	} else {
 		const SKDLength n_operands = skd_slice_length(skd_ir_operands(inst));
+		SKDIROperand* const operands = skd_alloca_array(&pass->stack, SKDIROperand, n_operands);
 		for (SKDLength i = 0; i < n_operands; i++) {
 			operands[i] = skd_ir_operand(inst, i);
 		}
@@ -274,12 +260,9 @@ static void skd_lower_heaps_remove(SKDLowerHeaps* heaps, SKDIRInst* inst, SKDIRO
 }
 
 static SKDBool skd_lower_heaps_has_heap(const SKDIRPass* pass) {
-	for skd_slice_each(const SKDIRValueInfo, info, pass->function->values) {
-		const SKDIRInst* const inst = info->def;
-		if (!inst || skd_ir_opcode(inst) != SKD_IR_GLOBAL) {
-			continue;
-		}
-		const SKDIRGlobal* const global = skd_slice_load(pass->module->globals, skd_ir_index(inst, 0));
+	const SKDIRSummary* const summary = skd_ir_summary(pass->module, pass->function, pass->ctx);
+	for (SKDLength i = summary->calls; i < summary->count; i++) {
+		const SKDIRGlobal* const global = skd_slice_load(pass->module->globals, summary->names[i]);
 		if (global->binding.kind == SKD_IR_BIND_HEAP) {
 			return true;
 		}
@@ -301,10 +284,10 @@ static void skd_lower_heaps_function(SKDIRPass* pass) {
 	heaps->derives = SKD_ALLOC_ARRAY(ctx, scratch, SKDUint8, n_values, true);
 	heaps->partly_stored = SKD_ALLOC_ARRAY(ctx, scratch, SKDUint8, n_values, true);
 	heaps->lowered = SKD_ALLOC_ARRAY(ctx, scratch, SKDUint8, n_values, true);
-	heaps->places = SKD_ALLOC_ARRAY(ctx, scratch, SKDLowerPlace, n_values, true);
+	heaps->sites = skd_ir_pass_sites(pass);
 	heaps->slots = SKD_ALLOC_ARRAY(ctx, scratch, SKDIROperand, n_values, true);
 	heaps->pointers = SKD_ALLOC_ARRAY(ctx, scratch, SKDLowerPointer, n_values, true);
-	skd_ir_handles(pass->module, fn, heaps->kinds);
+	skd_ir_handles(pass->module, fn, heaps->kinds, ctx);
 	skd_lower_heaps_scan(heaps);
 	if (!skd_lower_heaps_is_valid(heaps)) {
 		return;
@@ -322,7 +305,7 @@ static void skd_lower_heaps_function(SKDIRPass* pass) {
 			if (leaf) {
 				const SKDIROperand slot = skd_lower_heaps_slot(heaps, result);
 				const SKDIROperand operands[2] = { skd_ir_literal(heaps->slot_type_id), slot };
-				const SKDType* const type = skd_lower_heaps_type(heaps, result);
+				const SKDType* const type = skd_ir_value_type(fn, result);
 				const SKDIROperand handle = skd_lower_insert(pass, at, SKD_IR_BITCAST, type, operands, 2);
 				skd_lower_heaps_remove(heaps, inst, handle);
 			} else if (opcode == SKD_IR_STORE && skd_lower_heaps_derives_at(heaps, inst, 0)) {
@@ -347,6 +330,6 @@ void skd_lower_heaps(SKDIRModule* module, SKDLowerFlags flags, SKDContext* ctx) 
 	skd_memory_fill(&heaps, 0, sizeof heaps);
 	skd_ir_name_type(module, ctx, &SKD_TYPE_U32, &heaps.slot_type_id);
 	heaps.removals = skd_acquire_scratch_vec(ctx, SKDLowerRemoval, 16);
-	skd_lower_run(&heaps.pass, module, ctx, skd_lower_heaps_function);
+	skd_ir_pass_apply(&heaps.pass, module, ctx, skd_lower_heaps_function, SKD_NULLPTR, true);
 	skd_release_scratch_vec(ctx, heaps.removals);
 }

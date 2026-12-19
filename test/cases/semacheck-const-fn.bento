@@ -40,9 +40,19 @@ const fn stuck(n: u32) -> u32 {
 	return a;
 }
 
+const fn stuck_padded(n: u32) -> u32 {
+	let pad: [array; 900]u32;
+	pad[0] = n;
+	for let i: u32 = 0; i < n; i += 0 { // error: endless loop
+		pad[0] = n;
+	}
+	return pad[0];
+}
+
 const N = square(4);
 const BAD = outer(3);
 const STUCK = stuck(2);
+const STUCK_PADDED = stuck_padded(2);
 const FAR = picks(5);
 const G: u32 = same![u32](3);
 

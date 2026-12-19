@@ -25,11 +25,11 @@ static void skd_lower_columns_lanes(SKDLower* columns, SKDIRSlot* slot, const SK
 	SKDIRPass* const pass = &columns->pass;
 	const SKDIRInst* const inst = slot->inst;
 	const SKDIROpcode opcode = skd_ir_opcode(inst);
-	const SKDLength first = skd_ir_is_typed(opcode);
+	const SKDLength first = skd_ir_names_type(opcode);
 	const SKDUint32 n_operands = (SKDUint32)skd_slice_length(skd_ir_operands(inst));
 	const SKDUint32 cols = skd_type_cols(type);
 	const SKDType* const column = skd_type_member(type, 0);
-	SKDIROperand operands[SKD_IR_LIMIT];
+	SKDIROperand* const operands = skd_alloca_array(&pass->stack, SKDIROperand, n_operands);
 	SKDIROperand parts[4];
 	if (first) {
 		const SKDType* const from = skd_lower_columns_matrix(columns, inst, 1);
@@ -120,8 +120,7 @@ static SKDBool skd_lower_columns_is_lowered(const SKDLower* columns, const SKDIR
                                             const SKDType* type)
 {
 	const SKDIROpcode opcode = skd_ir_opcode(inst);
-	const SKDUint32 types = SKD_IR_OPCODES[opcode].types;
-	const SKDBool matrix = (types & SKD_IR_TYPES_MATRIX) != 0 || opcode == SKD_IR_CONVERT;
+	const SKDBool matrix = skd_ir_takes_matrices(opcode);
 	const SKDLowerFlags flags = columns->flags;
 	if (opcode == SKD_IR_MFMUL || opcode == SKD_IR_MTRANSPOSE) {
 		return skd_lower_has(flags, SKD_LOWER_BIT_PRODUCTS);
@@ -155,7 +154,13 @@ SKD_LOWER_EACH(columns)
 
 void skd_lower_columns(SKDIRModule* module, SKDLowerFlags flags, SKDContext* ctx) {
 	SKDLower columns;
+	SKDUint64 wants[SKD_IR_OPCODE_WORDS] = { 0 };
 	skd_memory_fill(&columns, 0, sizeof columns);
 	columns.flags = flags;
-	skd_lower_run(&columns.pass, module, ctx, skd_lower_columns_function);
+	for (SKDUint32 opcode = 0; opcode < SKD_IR_OPCODE_COUNT; opcode++) {
+		if (skd_ir_takes_matrices(opcode) || opcode == SKD_IR_MFMUL || opcode == SKD_IR_MTRANSPOSE) {
+			skd_ir_opcodes_add(wants, opcode, opcode);
+		}
+	}
+	skd_ir_pass_apply(&columns.pass, module, ctx, skd_lower_columns_function, wants, true);
 }

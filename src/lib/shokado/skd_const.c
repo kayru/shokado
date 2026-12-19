@@ -2,13 +2,17 @@
 #include "skd_math.h"
 #include "skd_system.h"
 
-static const SKDString SKD_CONST_OPERATORS[] = {
-#define SKD(name, text, ...) SKD_STRING_INIT(text),
+static const SKDOperatorRow SKD_CONST_OPERATORS[] = {
+#define SKD(name, text, bools, sints, uints, floats, enums, matrices) \
+	{ SKD_STRING_INIT(text), \
+	  bools * SKD_KINDS_BOOL | sints * SKD_KINDS_SINT | uints * SKD_KINDS_UINT \
+	    | floats * SKD_KINDS_FLOAT, \
+	  enums, matrices },
 #include "tab/operator.inl"
 };
 
-SKDString skd_operator_name(SKDOperator op) {
-	return SKD_CONST_OPERATORS[op];
+const SKDOperatorRow* skd_operator_row(SKDOperator op) {
+	return &SKD_CONST_OPERATORS[op];
 }
 
 // Base of literal from its prefix, 10 without one. Zero when radix does not match.
@@ -210,9 +214,10 @@ SKDLength skd_const_offset(const SKDType* type, SKDLength index) {
 	if (type->kind != SKD_TYPE_KIND_STRUCT) {
 		return index * skd_const_count(skd_type_member(type, 0));
 	}
+	const SKDTypeField* const fields = skd_type_struct_fields(type);
 	SKDLength offset = 0;
 	for (SKDLength i = 0; i < index; i++) {
-		offset += skd_const_count(skd_slice_load(type->parts, i));
+		offset += skd_const_count(fields[i].type);
 	}
 	return offset;
 }
@@ -270,8 +275,9 @@ SKDUint64 skd_const_encode(SKDScalarType scalar, SKDUint64 value) {
 void skd_const_store(const SKDType* type, SKDUint8* at, const SKDUint64* lanes, SKDLength* i) {
 	const SKDType* const under = skd_type_underlying(type);
 	if (under->kind == SKD_TYPE_KIND_SCALAR) {
-		const SKDUint64 bits = skd_const_encode(under->as.scalar, lanes[(*i)++]);
-		skd_const_store_bits(at, under->as.scalar.bits / 8, bits);
+		const SKDScalarType scalar = skd_type_scalar_of(under);
+		const SKDUint64 bits = skd_const_encode(scalar, lanes[(*i)++]);
+		skd_const_store_bits(at, scalar.bits / 8, bits);
 		return;
 	}
 	for (SKDLength n = skd_type_length(under), k = 0; k < n; k++) {
@@ -282,8 +288,9 @@ void skd_const_store(const SKDType* type, SKDUint8* at, const SKDUint64* lanes, 
 void skd_const_load(const SKDType* type, const SKDUint8* at, SKDUint64* lanes, SKDLength* i) {
 	const SKDType* const under = skd_type_underlying(type);
 	if (under->kind == SKD_TYPE_KIND_SCALAR) {
-		const SKDUint64 bits = skd_const_load_bits(at, under->as.scalar.bits / 8);
-		lanes[(*i)++] = skd_const_decode(under->as.scalar, bits);
+		const SKDScalarType scalar = skd_type_scalar_of(under);
+		const SKDUint64 bits = skd_const_load_bits(at, scalar.bits / 8);
+		lanes[(*i)++] = skd_const_decode(scalar, bits);
 		return;
 	}
 	for (SKDLength n = skd_type_length(under), k = 0; k < n; k++) {
@@ -323,7 +330,7 @@ SKDUint64 skd_const_number(const SKDType* type, SKDSint64 number) {
 	const SKDUint64 real = skd_f32_bits((SKDFloat32)number);
 	if (param && skd_const_floating(type)) {
 		return skd_const_pack(real, skd_const_round(&SKD_TYPE_F16, real));
-	} else if (!param && skd_type_scalar_of(type).kind == SKD_SCALAR_KIND_FLOAT) {
+	} else if (!param && skd_type_is_float(type)) {
 		return skd_const_round(type, real);
 	}
 	return (SKDUint64)number;
@@ -344,7 +351,7 @@ SKDStatus skd_const_lookup(SKDContext* ctx, const SKDAllocator* allocator, const
                            const SKDConst* key, SKDConst* result, SKDString* error)
 {
 	const SKDType* const from = table->type;
-	const SKDType* const keys = skd_slice_load(from->parts, 0);
+	const SKDType* const keys = skd_type_key(from);
 	const SKDType* const elem = skd_type_elem(from);
 	const SKDLength length = skd_const_count(elem);
 	SKDUint64 position = 0;
@@ -362,7 +369,7 @@ SKDStatus skd_const_lookup(SKDContext* ctx, const SKDAllocator* allocator, const
 SKDBool skd_const_swizzle(SKDContext* ctx, const SKDAllocator* allocator, const SKDConst* base,
                           SKDString components, const SKDType* type, SKDConst* result)
 {
-	const SKDBool real = skd_type_scalar_of(base->type).kind == SKD_SCALAR_KIND_FLOAT;
+	const SKDBool real = skd_type_is_float(base->type);
 	const SKDUint64 one = real ? skd_f32_bits(1.0f) : 1;
 	if (!skd_const_init(ctx, result, allocator, type)) {
 		return false;

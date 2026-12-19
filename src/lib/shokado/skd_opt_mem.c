@@ -23,6 +23,7 @@ struct SKDOptMemoryNode {
 	SKDUint32    alias;
 	SKDUint32    value_at;
 	SKDUint32    stored_at;
+	SKDUint32    stored_calls;
 	SKDUint32    subtree[2];
 	SKDUint32    direct[2];
 	SKDBool      listed;
@@ -43,6 +44,7 @@ struct SKDOptMemory {
 	SKDLength                           n_touched;
 	SKDLength                           n_saved;
 	SKDLength                           loads; // count of loads replaced by a known value
+	SKDUint32                           calls;
 	SKDOptFlags                         flags;
 };
 
@@ -88,7 +90,7 @@ static SKDUint32 skd_opt_memory_intern(SKDOptMemory* memory, SKDUint64 key, SKDU
 	if (!skd_map_find(skd_u64, &memory->nodes, key, &found)) {
 		const SKDUint32 alias = exact ? found : memory->nodes.values[parent].alias;
 		const SKDOptMemoryNode node = {
-			SKD_IR_NONE, SKD_NULLPTR, parent, alias, 0, 0, { 0, 0 }, { 0, 0 }, false
+			SKD_IR_NONE, SKD_NULLPTR, parent, alias, 0, 0, 0, { 0, 0 }, { 0, 0 }, false
 		};
 		skd_map_insert(memory->pass.ctx, skd_u64, &memory->nodes, key, node);
 	}
@@ -155,12 +157,13 @@ static void skd_opt_memory_access(SKDOptMemory* memory, SKDIRInst* inst, SKDBool
 	if (store && (memory->flags & SKD_OPT_DSE)) {
 		// store p, a; store p, b -> store p, b
 		const SKDUint32 reads = skd_opt_memory_version(memory, at, false);
-		if (node->stored && node->stored_at == reads) {
+		if (node->stored && node->stored_at == reads && node->stored_calls == memory->calls) {
 			skd_ir_inst_nop(node->stored);
 			memory->pass.changed++;
 		}
 		node->stored = inst;
 		node->stored_at = reads;
+		node->stored_calls = memory->calls;
 	}
 	skd_opt_memory_bump(memory, at, store);
 	if (!node->listed) {
@@ -212,7 +215,7 @@ static void skd_opt_memory_block(SKDOptMemory* memory, SKDIRBlock* block) {
 			skd_ir_pass_rewrite(&memory->pass, elem);
 			SKDIRInst* const inst = elem->inst;
 			const SKDIROpcode opcode = skd_ir_opcode(inst);
-			const SKDUint8 effect = skd_ir_pass_effect_of(memory->pass.effects, inst);
+			const SKDUint16 effect = skd_ir_pass_effect_of(memory->pass.effects, inst);
 			if (opcode == SKD_IR_GLOBAL) {
 				const SKDUint64 key = SKD_OPT_MEMORY_GLOBAL | skd_ir_index(inst, 0);
 				memory->at[skd_ir_result(inst)] = skd_opt_memory_intern(memory, key, 0, true);
@@ -221,10 +224,7 @@ static void skd_opt_memory_block(SKDOptMemory* memory, SKDIRBlock* block) {
 			} else if (opcode == SKD_IR_LOAD || opcode == SKD_IR_STORE) {
 				skd_opt_memory_access(memory, inst, opcode == SKD_IR_STORE);
 			} else if (opcode == SKD_IR_CALL && !(effect & SKD_IR_PASS_EFFECT_IMPURE)) {
-				const SKDLength m = effect & SKD_IR_PASS_EFFECT_READS ? memory->n_touched : 0;
-				for (SKDLength j = 0; j < m; j++) {
-					memory->nodes.values[memory->touched[j]].stored = SKD_NULLPTR;
-				}
+				memory->calls += (effect & SKD_IR_PASS_EFFECT_READS) != 0;
 			} else if (effect & SKD_IR_PASS_EFFECT_IMPURE && opcode != SKD_IR_IMGSTORE
 			        && opcode != SKD_IR_BR && !skd_ir_is_ray_query(opcode))
 			{
@@ -271,9 +271,9 @@ static SKDUint64 skd_opt_narrow_count_lanes(SKDOptNarrow* narrow, const SKDType*
 	SKDUint32 found = 0;
 	if (skd_map_find(skd_pointer, &narrow->counts, type, &found)) {
 		return narrow->counts.values[found];
-	} else if (type->kind == SKD_TYPE_KIND_VECTOR || type->kind == SKD_TYPE_KIND_MATRIX) {
+	} else if (skd_type_is_vector_or_matrix(type)) {
 		lanes = skd_type_lanes(type);
-	} else if (type->kind == SKD_TYPE_KIND_ARRAY || type->kind == SKD_TYPE_KIND_TABLE) {
+	} else if (skd_type_is_sequence(type)) {
 		const SKDUint64 part = skd_opt_narrow_count_lanes(narrow, skd_type_elem(type));
 		lanes = part != 0 && skd_type_length(type) > cap / part ? cap : skd_type_length(type) * part;
 	} else if (type->kind == SKD_TYPE_KIND_STRUCT) {
@@ -289,8 +289,7 @@ static SKDUint64 skd_opt_narrow_count_lanes(SKDOptNarrow* narrow, const SKDType*
 
 static SKDBool skd_opt_narrow_is_split(SKDOptNarrow* narrow, SKDIRValue value) {
 	const SKDType* const type = skd_slice_addr(narrow->pass.function->values, value)->type;
-	const SKDTypeKind kind = type->kind;
-	if (kind != SKD_TYPE_KIND_STRUCT && kind != SKD_TYPE_KIND_ARRAY && kind != SKD_TYPE_KIND_TABLE) {
+	if (type->kind != SKD_TYPE_KIND_STRUCT && !skd_type_is_sequence(type)) {
 		return false;
 	} else if (skd_type_is_generic(type) || narrow->users[value] == SKD_IR_VALUE_NONE) {
 		return false;
@@ -362,11 +361,11 @@ static void skd_opt_narrow_step(SKDOptNarrow* narrow, SKDIRBlock* block, SKDLeng
 		const SKDBool split = skd_opt_narrow_is_split(narrow, user);
 		SKDOptNarrowMember* const member = &narrow->members.values[found];
 		if (member->access == SKD_IR_VALUE_NONE) {
-			const SKDType* parts[2] = { type, skd_type_space_of(skd_ir_edit_type(editor, pointer)) };
+			const SKDType* const space = skd_type_space_of(skd_ir_edit_type(editor, pointer));
 			const SKDIROperand operands[2] = { skd_ir_value(pointer), skd_ir_literal(id) };
 			const SKDType* access = SKD_NULLPTR;
-			const SKDType reference = skd_type_compose(SKD_TYPE_KIND_REFERENCE, parts, 2);
-			skd_type_intern(&narrow->pass.module->types, narrow->pass.ctx, reference, &access);
+			skd_type_intern_ref_in(&narrow->pass.module->types, narrow->pass.ctx, type, space,
+				&access);
 			member->access = skd_ir_edit_insert(editor, block, at, SKD_IR_ACCESS, access, operands, 2);
 		}
 		if (split) {

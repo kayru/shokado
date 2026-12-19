@@ -38,9 +38,11 @@ SKDBool skd_string_fold_equal(SKDString lhs, SKDString rhs) {
 	return true;
 }
 
-SKDLength skd_string_search(const SKDString* strings, SKDLength count, SKDString name) {
+SKDLength skd_string_search(const SKDString* strings, SKDLength count, SKDLength stride,
+                            SKDString name)
+{
 	for (SKDLength i = 0; i < count; i++) {
-		if (skd_string_equal(strings[i], name)) {
+		if (skd_string_equal(*(const SKDString*)((const SKDUint8*)strings + i * stride), name)) {
 			return i;
 		}
 	}
@@ -334,6 +336,12 @@ SKDBool skd_bitset_init(SKDContext* ctx, SKDBitset* bitset, const SKDAllocator* 
 	return bitset->words || n_words == 0;
 }
 
+void skd_bitset_join(SKDBitset* bitset, const SKDBitset* other) {
+	for (SKDLength n = skd_bitset_words(other->size), i = 0; i < n; i++) {
+		bitset->words[i] |= other->words[i];
+	}
+}
+
 void skd_bitset_fini(SKDBitset* bitset) {
 	const SKDLength n_words = skd_bitset_words(bitset->size);
 	SKD_FREE_ARRAY(bitset->allocator, bitset->words, SKDBitsetWord, n_words);
@@ -539,11 +547,9 @@ SKDSint32 skd_bigint_bits(const SKDBigint* big) {
 	if (length == 0) {
 		return 0;
 	}
-	SKDSint32 bits = (SKDSint32)(length - 1) * SKD_BIGINT_WORD_SIZE;
-	for (SKDBigintWord top = skd_array_load(*big, length - 1); top != 0; top >>= 1) {
-		bits++;
-	}
-	return bits;
+	const SKDBigintWord top = skd_array_load(*big, length - 1);
+	const SKDSint32 high = top != 0 ? 64 - (SKDSint32)skd_clz(top) : 0;
+	return (SKDSint32)(length - 1) * SKD_BIGINT_WORD_SIZE + high;
 }
 
 SKDDiagnostic skd_diagnostic_make(SKDStatus status, SKDString file, const SKDLines* lines,
@@ -558,4 +564,10 @@ SKDDiagnostic skd_diagnostic_make(SKDStatus status, SKDString file, const SKDLin
 
 SKDDiagnostic skd_diagnostic_bare(SKDStatus status) {
 	return skd_diagnostic_make(status, skd_string_make(SKD_NULLPTR, 0), SKD_NULLPTR, SKD_OFFSET_NONE);
+}
+
+SKDDiagnostic skd_diagnostic_locate_none(const void* udata, SKDLocation at) {
+	(void)udata;
+	(void)at;
+	return skd_diagnostic_bare(SKD_STATUS_INVALID);
 }

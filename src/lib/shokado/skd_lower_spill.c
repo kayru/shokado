@@ -28,8 +28,8 @@ static void skd_lower_spill_visit(SKDIRPass* pass, SKDIRBlock* block, SKDLength 
 	}
 	const SKDType* const elem = skd_type_member(aggregate, 0);
 	SKDIRBlock* const body = skd_ir_body(pass->function);
-	const SKDType* const ref = skd_lower_intern_reference(pass, aggregate, SKD_SPACE_THREAD);
-	const SKDIRValue local = skd_ir_edit_insert(editor, body, 0, SKD_IR_ALLOCA, ref, SKD_NULLPTR, 0);
+	const SKDLowerPlace start = { body, 0 };
+	const SKDIRValue local = skd_lower_alloca(pass, start, aggregate);
 	SKDIROperand stored[2] = { skd_ir_value(local), skd_ir_operand(inst, 0) };
 	const SKDIROperand step[2] = { skd_ir_value(local), skd_ir_operand(inst, last) };
 	skd_ir_edit_build(editor, block, at, SKD_IR_STORE, SKD_NULLPTR, 0, stored, 2, SKD_NULLPTR);
@@ -48,5 +48,5 @@ SKD_LOWER_EACH(spill)
 void skd_lower_spill(SKDIRModule* module, SKDLowerFlags flags, SKDContext* ctx) {
 	(void)flags;
 	SKDIRPass pass;
-	skd_lower_run(&pass, module, ctx, skd_lower_spill_function);
+	skd_ir_pass_apply(&pass, module, ctx, skd_lower_spill_function, SKD_NULLPTR, true);
 }

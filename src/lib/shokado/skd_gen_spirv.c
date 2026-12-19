@@ -29,12 +29,10 @@ static const struct {
 	SKDUint16       code;
 	SKDUint16       number;
 	SKDGenExtension extension;
-	SKDBool         math;
 } SKD_SPIRV_OPCODES[] = {
 #define SKD(name, text, commutes, effect, results, least, most, types, kinds, token, bools, sints, \
-            uints, floats, spirv, std450, glsl, llvm, literal, dxil, air, extension, ...) \
-	{ SKD_SPV_OP_##spirv, std450, SKD_GEN_EXT_##extension, \
-	  SKD_GEN_KIND_##kinds == SKD_GEN_KIND_FLOAT },
+            uints, floats, spirv, std450, glsl, llvm, fixed, dxil, air, extension, ...) \
+	{ SKD_SPV_OP_##spirv, std450, SKD_GEN_EXT_##extension },
 #include "tab/ir_opcode.inl"
 };
 
@@ -66,6 +64,7 @@ enum SKDSPIRVClass {
 	SKD_SPV_OUTPUT           = 3,
 	SKD_SPV_WORKGROUP        = 4,
 	SKD_SPV_PRIVATE          = 6,
+	SKD_SPV_PUSH_CONSTANT    = 9,
 	SKD_SPV_FUNCTION         = 7,
 	SKD_SPV_IMAGE            = 11,
 	SKD_SPV_STORAGE_BUFFER   = 12
@@ -83,6 +82,7 @@ enum SKDSPIRVDecoration {
 	SKD_SPV_NON_READABLE    = 25,
 	SKD_SPV_NO_PERSPECTIVE  = 13,
 	SKD_SPV_FLAT            = 14,
+	SKD_SPV_INVARIANT       = 18,
 	SKD_SPV_LOCATION        = 30,
 	SKD_SPV_INDEX           = 32,
 	SKD_SPV_BINDING         = 33,
@@ -111,6 +111,7 @@ enum SKDSPIRVCapability {
 	SKD_SPV_IMAGE1D                  = 44,
 	SKD_SPV_SAMPLED_CUBE_ARRAY       = 45,
 	SKD_SPV_IMAGE_MS_ARRAY           = 48,
+	SKD_SPV_STORAGE_EXTENDED_FORMATS = 49,
 	SKD_SPV_READ_WITHOUT_FORMAT      = 55, // StorageImageReadWithoutFormat
 	SKD_SPV_WRITE_WITHOUT_FORMAT     = 56, // StorageImageWriteWithoutFormat
 	SKD_SPV_DOT_INPUT_ALL            = 6016,
@@ -183,22 +184,24 @@ struct SKDSPIRVIndex {
 	SKDUint32 literal; // set when value is the index itself
 	SKDUint32 value;
 	SKDUint32 type;    // type of the value ID
+	SKDUint32 parent;  // the index before it in its chain, plus 1, or 0 for the first
 };
 
 // The base of every pointer value is recorded.
 struct SKDSPIRVValue {
 	SKDUint32 id;
-	SKDUint32 base;     // variable or parameter the pointer starts from
+	SKDUint32 base;  // variable or parameter the pointer starts from
 	SKDUint32 sampler;
-	SKDUint32 first;    // into SKDSPIRV::indexes
+	SKDUint32 last;  // index of the chain in SKDSPIRV::indexes, linked back to the first
 	SKDUint32 count;
-	SKDUint8  space;    // storage class of the pointer
+	SKDUint8  space; // storage class of the pointer
 	SKDUint8  layout;
-	SKDUint8  constant; // the ID is a constant of the module
-	SKDUint8  chain;    // read by something other than an access and needs an access chain
-	SKDUint8  read;     // used as something other than the value a store writes
+	SKDUint8  chain; // read by something other than an access and needs an access chain
+	SKDUint8  read;  // used as something other than the value a store writes
 	SKDUint8  heap;
 	SKDUint8  format;
+	SKDUint8  joined;
+	SKDUint8  depth;
 };
 
 // Label of the last block before the merge for each arm of an if, or 0 for arms that do not get
@@ -233,12 +236,18 @@ struct SKDSPIRVEnvironment {
 #define SKD_SPIRV_CAPABILITY_LIMIT 8192
 #define SKD_SPIRV_EXTENSION_LIMIT  16
 
+// The word count of an instruction, its own first word included, is a 16-bit field.
+#define SKD_SPIRV_WORD_LIMIT 0xffffu
+
 struct SKDSPIRV {
 	SKDGenerator                      base;
 	const SKDSPIRVEnvironment*        environment;
 	SKDIRBindCounts                   counts;
+	SKDUint32                         immediate_block;
 	SKDUint32                         version;                           // as 100 to 160
 	SKDUint32                         bound;
+	SKDUint32                         io_first;
+	SKDUint32                         io_count;
 	SKDUint32                         imports[SKD_GEN_EXT_COUNT];        // extended instruction sets, once made
 	SKDUint32                         label;                             // label of the block being written
 	SKDUint64                         n_constituents;
@@ -261,13 +270,16 @@ struct SKDSPIRV {
 	SKDVec(SKDSPIRVKey)               keys;                              // backed by a scratch arena of the context
 	SKDTable                          key_ids;                           // backed by a scratch arena of the context
 	SKDTable                          global_of;                         // global of each variable in variable_of, by its ID, backed by a scratch arena of the context
+	SKDSet(SKDUint64)                 nulls;                             // IDs of zero-bit constants, backed by a scratch arena of the context
 	SKDMap(SKDUint64, SKDSPIRVStruct) structs;                           // backed by a scratch arena of the context
 	SKDVec(SKDSPIRVValue)             values;                            // one per value of the function being written, backed by a scratch arena of the context
+	SKDVec(SKDBool)                   constants;                         // one per value, true for a constant of the module, backed by a scratch arena of the context
 	SKDBitset                         nonuniform;
+	SKDBitset                         invariant;
 	SKDVec(SKDSPIRVIndex)             indexes;                           // backed by a scratch arena of the context
 	SKDVec(SKDUint32)                 functions;                         // ID of each function once called, backed by a scratch arena of the context
 	SKDVec(SKDUint32)                 callees;                           // functions in the order they are written, backed by a scratch arena of the context
-	SKDVec(SKDUint32)                 interface;                         // Input and Output variables of the entry, backed by a scratch arena of the context
+	SKDVec(SKDUint32)                 interfaces;                        // Input and Output variables of the entry, backed by a scratch arena of the context
 	SKDVec(SKDUint32)                 globals;                           // every other global variable, backed by a scratch arena of the context
 	SKDVec(SKDSPIRVSelection)         selections;                        // ifs around the code being written, backed by a scratch arena of the context
 	SKDVec(SKDSPIRVLoop)              loops;                             // loops around that code, backed by a scratch arena of the context
@@ -283,6 +295,7 @@ struct SKDSPIRV {
 	SKDVec(SKDUint8)                  access;                            // per global, 1 when read and 2 when written, backed by a scratch arena of the context
 	SKDVec(SKDUint8)                  samples;
 	SKDVec(SKDUint8)                  formats;
+	SKDVec(SKDIRImmediate)            immediates;
 };
 
 static const SKDUint32 SKD_SPIRV_SCOPES[] = {
@@ -293,11 +306,6 @@ static const SKDUint32 SKD_SPIRV_SCOPES[] = {
 static const SKDUint32 SKD_SPIRV_STAGES[] = {
 #define SKD(name, text, air, library, dxil, kind, spirv) spirv,
 #include "tab/ir_stage.inl"
-};
-
-static const SKDUint8 SKD_SPIRV_FORMATS[] = {
-#define SKD(name, spirv_format, glsl_format) spirv_format,
-#include "tab/scalar_kind.inl"
 };
 
 static const SKDSPIRVEnvironment SKD_SPIRV_ENVIRONMENTS[] = {
@@ -329,6 +337,10 @@ void skd_gen_spirv_environment(const SKDGenOptions* options, SKDGenEnvironment* 
 	environment->missing = found->missing;
 	environment->native = found->native;
 	environment->api = found->vulkan ? SKD_GEN_API_VK : SKD_GEN_API_GL;
+	if (found->vulkan && options->vk_shader_integer_functions2) {
+		static const SKDLowerFlags INTEL_FINDS = SKD_LOWER_FLAGS(SKD_LOWERS_FIND);
+		environment->missing = skd_lower_join(environment->missing, INTEL_FINDS);
+	}
 }
 
 #define skd_spirv_acquire(spirv) skd_acquire_scratch((spirv)->base.ctx)
@@ -338,6 +350,8 @@ void skd_gen_spirv_environment(const SKDGenOptions* options, SKDGenEnvironment* 
 	skd_release_scratch((spirv)->base.ctx, (scratch))
 
 #define skd_spirv_fail(spirv, ...) skd_fail((spirv)->base.ctx, SKD_STATUS_INVALID, __VA_ARGS__)
+
+#define SKD_SPIRV_INTERFACES 128
 
 static SKDUint32 skd_spirv_id(SKDSPIRV* spirv) {
 	return spirv->bound++;
@@ -358,6 +372,11 @@ static void skd_spirv_push_words(SKDSPIRV* spirv, SKDSPIRVSection section, const
 static void skd_spirv_emit(SKDSPIRV* spirv, SKDSPIRVSection section, SKDUint32 opcode,
                            const SKDUint32* words, SKDLength count)
 {
+	if (count >= SKD_SPIRV_WORD_LIMIT) {
+		skd_spirv_fail(spirv, "SPIR-V instructions cannot be longer than {} words",
+			(SKDUint64)SKD_SPIRV_WORD_LIMIT);
+		return;
+	}
 	skd_spirv_push_word(spirv, section, (SKDUint32)((count + 1) << 16) | opcode);
 	skd_spirv_push_words(spirv, section, words, count);
 }
@@ -422,7 +441,7 @@ static void skd_spirv_require(SKDSPIRV* spirv, SKDGenExtension extension) {
 	const SKDLength n = spirv->n_extensions;
 	skd_spirv_declare_capability(spirv, SKD_SPIRV_REQUIREMENTS[extension].capability);
 	if (skd_string_length(name) != 0 && (core == 0 || spirv->version < core)
-	 && skd_string_search(spirv->extensions, n, name) == n)
+	 && skd_string_search(spirv->extensions, n, sizeof(SKDString), name) == n)
 	{
 		spirv->extensions[spirv->n_extensions++] = name;
 		skd_spirv_emit_text(spirv, SKD_SPIRV_EXTENSIONS, SKD_SPV_OP_EXTENSION, SKD_NULLPTR, 0, name);
@@ -492,7 +511,16 @@ static SKDUint32 skd_spirv_intern_type(SKDSPIRV* spirv, SKDUint32 opcode, const 
 static SKDUint32 skd_spirv_intern_constant(SKDSPIRV* spirv, SKDUint32 opcode,
                                            const SKDUint32* operands, SKDLength count)
 {
-	return skd_spirv_intern(spirv, SKD_SPV_NO_LAYOUT, opcode, operands, count, true);
+	const SKDUint32 id = skd_spirv_intern(spirv, SKD_SPV_NO_LAYOUT, opcode, operands, count, true);
+	const SKDBool zero = opcode == SKD_SPV_OP_CONSTANT_FALSE
+	                  || opcode == SKD_SPV_OP_CONSTANT_NULL
+	                  || (opcode == SKD_SPV_OP_CONSTANT && operands[1] == 0
+	                      && (count < 3 || operands[2] == 0));
+	if (zero) {
+		const SKDUint64 key = id;
+		skd_set_insert(spirv->base.ctx, skd_u64, &spirv->nulls, key);
+	}
+	return id;
 }
 
 static SKDUint32 skd_spirv_int(SKDSPIRV* spirv, SKDUint32 bits, SKDBool sign) {
@@ -578,7 +606,7 @@ static void skd_spirv_require_bit_storage(SKDSPIRV* spirv, const SKDType* type, 
 		const SKDBool declared = entry->declared >> space & 1;
 		entry->declared |= 1u << space;
 		for (SKDLength n = declared ? 0 : skd_type_length(type), i = 0; i < n; i++) {
-			skd_spirv_require_bit_storage(spirv, skd_slice_load(type->parts, i), space, layout);
+			skd_spirv_require_bit_storage(spirv, skd_type_member(type, i), space, layout);
 		}
 		return;
 	}
@@ -586,13 +614,15 @@ static void skd_spirv_require_bit_storage(SKDSPIRV* spirv, const SKDType* type, 
 		return;
 	}
 	const SKDBool wide = scalar.bits == 16;
-	const SKDBool interface = space == SKD_SPV_INPUT || space == SKD_SPV_OUTPUT;
+	const SKDBool io = space == SKD_SPV_INPUT || space == SKD_SPV_OUTPUT;
 	SKDGenExtension extension = SKD_GEN_EXT_STORAGE16;
 	if (space == SKD_SPV_UNIFORM) {
 		extension = wide ? SKD_GEN_EXT_UNIFORM16 : SKD_GEN_EXT_UNIFORM8;
+	} else if (space == SKD_SPV_PUSH_CONSTANT) {
+		extension = wide ? SKD_GEN_EXT_PUSH_CONSTANT16 : SKD_GEN_EXT_PUSH_CONSTANT8;
 	} else if (!wide) {
 		extension = SKD_GEN_EXT_STORAGE8;
-	} else if (interface) {
+	} else if (io) {
 		extension = SKD_GEN_EXT_INPUT_OUTPUT16;
 	}
 	skd_spirv_require(spirv, extension);
@@ -612,24 +642,32 @@ static SKDUint32 skd_spirv_first(SKDSPIRV* spirv, SKDUint32 space, SKDUint32 var
 static SKDUint32 skd_spirv_helper(SKDSPIRV* spirv, SKDUint32 type);
 
 // Make the OpTypeImage of an image type, with the format left Unknown unless atomics need one.
-static SKDUint32 skd_spirv_image(SKDSPIRV* spirv, const SKDType* type, SKDUint32 format) {
-	const SKDBool sampled = type->as.image.kind != SKD_IMAGE_STORAGE;
-	const SKDBool cube = type->as.image.dimensions == 6;
+static SKDUint32 skd_spirv_image(SKDSPIRV* spirv, const SKDType* type, SKDUint32 format,
+                                 SKDUint32 depth)
+{
+	const SKDTypeImage* const img = skd_type_as_image(type);
+	const SKDBool sampled = !skd_type_is_image(type);
+	const SKDBool cube = skd_type_is_cube(img);
 	const SKDUint32 texel = skd_spirv_scalar(spirv, skd_type_texel(type), SKD_SPV_NO_LAYOUT);
+	const SKDBool layered = skd_type_is_layered(img);
+	const SKDBool multisampled = skd_type_is_multisampled(img);
 	const SKDUint32 words[7] = {
-		texel, cube ? 3 : type->as.image.dimensions - 1, 0, type->as.image.layered ? 1u : 0u,
-		type->as.image.multisampled ? 1u : 0u, sampled ? 1u : 2u, format
+		texel, cube ? 3 : (SKDUint32)img->dimensions - 1, depth, layered ? 1u : 0u,
+		multisampled ? 1u : 0u, sampled ? 1u : 2u, format
 	};
-	if (type->as.image.dimensions == 1) {
+	if (img->dimensions == 1) {
 		skd_spirv_declare_capability(spirv, sampled ? SKD_SPV_SAMPLED1D : SKD_SPV_IMAGE1D);
-	} else if (cube && type->as.image.layered) {
+	} else if (cube && layered) {
 		const SKDUint32 capability = sampled ? SKD_SPV_SAMPLED_CUBE_ARRAY : SKD_SPV_IMAGE_CUBE_ARRAY;
 		skd_spirv_declare_capability(spirv, capability);
-	} else if (type->as.image.multisampled && !sampled) {
+	} else if (multisampled && !sampled) {
 		skd_spirv_declare_capability(spirv, SKD_SPV_STORAGE_MULTISAMPLE);
-		if (type->as.image.layered) {
+		if (layered) {
 			skd_spirv_declare_capability(spirv, SKD_SPV_IMAGE_MS_ARRAY);
 		}
+	}
+	if (format != SKD_IR_FORMAT_NONE && skd_ir_format_row((SKDIRFormat)format)->extended) {
+		skd_spirv_declare_capability(spirv, SKD_SPV_STORAGE_EXTENDED_FORMATS);
 	}
 	return skd_spirv_intern_type(spirv, SKD_SPV_OP_TYPE_IMAGE, words, 7);
 }
@@ -702,27 +740,28 @@ static void skd_spirv_decorate_matrix(SKDSPIRV* spirv, SKDUint32 id, SKDUint32 m
 }
 
 static SKDUint32 skd_spirv_struct(SKDSPIRV* spirv, const SKDType* type, SKDSPIRVLayout layout) {
-	const SKDTypes fields = skd_type_params(type);
+	const SKDTypeFields fields = skd_type_fields(type);
+	const SKDLength count = skd_slice_length(fields);
 	const SKDSPIRVStruct* const found = skd_spirv_find_struct(spirv, type, layout);
 	SKDUint32 members[SKD_IR_LIMIT + 1] = { 0 };
 	SKDSPIRVStruct entry = { 0, 0, false };
 	if (found) {
 		return found->id;
-	} else if (skd_slice_length(fields) > SKD_COUNTOF(members)) {
+	} else if (count > SKD_COUNTOF(members)) {
 		return skd_spirv_fail(spirv, "this struct has too many fields for SPIR-V");
 	}
 	for skd_slice_enumerate(i, fields) {
-		members[i] = skd_spirv_type(spirv, skd_slice_load(fields, i), layout);
+		members[i] = skd_spirv_type(spirv, skd_slice_addr(fields, i)->type, layout);
 	}
 	// Structs may repeat in SPIR-V. The layout is part of the key, and laid-out structs get IDs and
 	// decorations apart from structs with no layout.
-	const SKDLength count = skd_slice_length(fields);
 	entry.id = skd_spirv_intern(spirv, layout, SKD_SPV_OP_TYPE_STRUCT, members, count, false);
 	const SKDBool undecorated = skd_spirv_mark_decorated(spirv, layout, entry.id, SKD_SPV_OFFSET);
 	for skd_slice_enumerate(i, fields) {
-		const SKDType* const field = skd_slice_load(fields, i);
+		const SKDTypeField* const member = skd_slice_addr(fields, i);
+		const SKDType* const field = member->type;
 		if (undecorated) {
-			const SKDUint64 offset = skd_layout_offset(type, i);
+			const SKDUint64 offset = member->offset;
 			skd_spirv_member_decorate(spirv, entry.id, i, SKD_SPV_OFFSET, offset, 1);
 			skd_spirv_decorate_matrix(spirv, entry.id, i, field);
 		}
@@ -763,7 +802,7 @@ static SKDUint32 skd_spirv_tuple(SKDSPIRV* spirv, SKDTypes elems) {
 static SKDUint32 skd_spirv_type(SKDSPIRV* spirv, const SKDType* type, SKDSPIRVLayout layout) {
 	type = skd_type_underlying(type);
 	if (type->kind == SKD_TYPE_KIND_SCALAR) {
-		return skd_spirv_scalar(spirv, type->as.scalar, layout);
+		return skd_spirv_scalar(spirv, skd_type_scalar_of(type), layout);
 	} else if (type->kind == SKD_TYPE_KIND_VECTOR) {
 		const SKDUint32 scalar = skd_spirv_scalar(spirv, skd_type_scalar_of(type), layout);
 		return skd_spirv_vector(spirv, scalar, skd_type_lanes(type));
@@ -772,24 +811,24 @@ static SKDUint32 skd_spirv_type(SKDSPIRV* spirv, const SKDType* type, SKDSPIRVLa
 			skd_spirv_type(spirv, skd_type_member(type, 0), layout), skd_type_cols(type)
 		};
 		return skd_spirv_intern_type(spirv, SKD_SPV_OP_TYPE_MATRIX, words, 2);
-	} else if (type->kind == SKD_TYPE_KIND_ARRAY || type->kind == SKD_TYPE_KIND_TABLE) {
+	} else if (skd_type_is_sequence(type)) {
 		return skd_spirv_array(spirv, type, layout);
 	} else if (type->kind == SKD_TYPE_KIND_STRUCT) {
 		return skd_spirv_struct(spirv, type, layout);
 	} else if (type->kind == SKD_TYPE_KIND_TUPLE) {
-		return skd_spirv_tuple(spirv, type->parts);
-	} else if (type->kind == SKD_TYPE_KIND_REFERENCE) {
+		return skd_spirv_tuple(spirv, skd_type_tuple_types(type));
+	} else if (type->kind == SKD_TYPE_KIND_REF) {
 		const SKDUint32 pointee = skd_spirv_type(spirv, skd_type_nonref(type), SKD_SPV_NO_LAYOUT);
 		return skd_spirv_pointer(spirv, SKD_SPV_FUNCTION, pointee);
-	} else if (type->kind == SKD_TYPE_KIND_IMAGE || type->kind == SKD_TYPE_KIND_SAMPLER) {
+	} else if (type->kind == SKD_TYPE_KIND_ACCELERATION) {
+		return skd_spirv_intern_type(spirv, SKD_SPV_OP_TYPE_ACCELERATION_STRUCTURE, SKD_NULLPTR, 0);
+	} else if (skd_type_is_handle(type)) {
 		if (type->kind == SKD_TYPE_KIND_SAMPLER && !spirv->environment->vulkan) {
 			return skd_spirv_fail(spirv,
 				"OpenGL has no separate samplers and binds '[sampled; N]T' instead");
 		}
 		const SKDUint32 word = skd_spirv_int(spirv, 32, false);
 		return skd_spirv_vector(spirv, word, skd_type_is_sampled(type) ? 4 : 2);
-	} else if (type->kind == SKD_TYPE_KIND_ACCELERATION) {
-		return skd_spirv_intern_type(spirv, SKD_SPV_OP_TYPE_ACCELERATION_STRUCTURE, SKD_NULLPTR, 0);
 	} else if (type->kind == SKD_TYPE_KIND_RAYQUERY) {
 		const SKDUint32 query = skd_spirv_intern_type(spirv, SKD_SPV_OP_TYPE_RAY_QUERY, SKD_NULLPTR, 0);
 		return skd_spirv_pointer(spirv, SKD_SPV_FUNCTION, query);
@@ -797,14 +836,16 @@ static SKDUint32 skd_spirv_type(SKDSPIRV* spirv, const SKDType* type, SKDSPIRVLa
 	return 0;
 }
 
-static SKDUint32 skd_spirv_opaque(SKDSPIRV* spirv, const SKDType* type, SKDUint32 format) {
+static SKDUint32 skd_spirv_opaque(SKDSPIRV* spirv, const SKDType* type, SKDUint32 format,
+                                  SKDUint32 depth)
+{
 	if (type->kind == SKD_TYPE_KIND_SAMPLER) {
 		return skd_spirv_intern_type(spirv, SKD_SPV_OP_TYPE_SAMPLER, SKD_NULLPTR, 0);
 	} else if (type->kind == SKD_TYPE_KIND_ACCELERATION) {
 		return skd_spirv_type(spirv, type, SKD_SPV_NO_LAYOUT);
 	}
-	const SKDUint32 image = skd_spirv_image(spirv, type, format);
-	return type->as.image.kind == SKD_IMAGE_SAMPLED
+	const SKDUint32 image = skd_spirv_image(spirv, type, format, depth);
+	return skd_type_is_sampled(type)
 		? skd_spirv_intern_type(spirv, SKD_SPV_OP_TYPE_SAMPLED_IMAGE, &image, 1)
 		: image;
 }
@@ -830,6 +871,16 @@ static SKDUint32 skd_spirv_value_type(SKDSPIRV* spirv, SKDIRValue value) {
 	return skd_spirv_type(spirv, skd_spirv_type_of(spirv, value), SKD_SPV_NO_LAYOUT);
 }
 
+static SKDBool skd_spirv_has_descriptor_heap(const SKDSPIRV* spirv) {
+	return spirv->environment->vulkan && spirv->version >= 120
+	    && spirv->base.options->vk_descriptor_heap;
+}
+
+static SKDBool skd_spirv_stores_combined(const SKDSPIRV* spirv) {
+	return !spirv->environment->vulkan
+	    || (spirv->base.options->vk_combined_image_samplers && !skd_spirv_has_descriptor_heap(spirv));
+}
+
 #define skd_spirv_operand_type(spirv, inst, index) \
 	skd_gen_operand_type(&(spirv)->base, (inst), (index))
 
@@ -837,12 +888,16 @@ static SKDUint32 skd_spirv_operand(SKDSPIRV* spirv, const SKDIRInst* inst, SKDLe
 	if (skd_ir_is_literal_at(inst, index)) {
 		const SKDIRLiteral literal =
 			skd_ir_operand_literal(spirv->base.module, spirv->base.function, inst, index);
-		return skd_spirv_imm(spirv, skd_type_underlying(literal.type)->as.scalar, literal.imm);
+		return skd_spirv_imm(spirv, skd_type_scalar_of(literal.type),
+			literal.imm);
 	}
 	const SKDSPIRVValue* const record = &spirv->values[skd_ir_index(inst, index)];
 	const SKDType* const type = skd_spirv_operand_type(spirv, inst, index);
 	if ((record->base || record->sampler) && skd_type_is_handle(type)) {
 		return skd_spirv_fail(spirv, "'{}' is bound to the entry point and has no handle to store",
+			type);
+	} else if (record->joined && skd_spirv_stores_combined(spirv)) {
+		return skd_spirv_fail(spirv, "'{}' is joined in the shader and has no combined handle to store",
 			type);
 	} else if (record->heap) {
 		return skd_spirv_fail(spirv, "the SPIR-V target cannot use '{}' from a heap whole yet", type);
@@ -918,13 +973,70 @@ static SKDUint32 skd_spirv_local(SKDSPIRV* spirv, SKDUint32 pointee) {
 	return id;
 }
 
+static SKDBool skd_spirv_all_null(const SKDSPIRV* spirv, const SKDUint32* parts, SKDLength count) {
+	if (count == 0) {
+		return false;
+	}
+	for (SKDLength i = 0; i < count; i++) {
+		const SKDUint64 key = parts[i];
+		SKDUint32 at = 0;
+		if (!skd_set_find(skd_u64, &spirv->nulls, key, &at)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static SKDBool skd_spirv_can_replicate(const SKDSPIRV* spirv, const SKDUint32* parts,
+                                       SKDLength count)
+{
+	if (!spirv->base.options->vk_shader_replicated_composites || !spirv->environment->vulkan
+	 || count <= 1)
+	{
+		return false;
+	}
+	for (SKDLength i = 1; i < count; i++) {
+		if (parts[i] != parts[0]) {
+			return false;
+		}
+	}
+	return true;
+}
+
 static SKDUint32 skd_spirv_constant_composite(SKDSPIRV* spirv, SKDUint32 type,
                                               const SKDUint32* parts, SKDLength count)
 {
-	SKDUint32 words[SKD_IR_LIMIT + 8];
+	if (skd_spirv_all_null(spirv, parts, count)) {
+		return skd_spirv_intern_constant(spirv, SKD_SPV_OP_CONSTANT_NULL, &type, 1);
+	} else if (skd_spirv_can_replicate(spirv, parts, count)) {
+		const SKDUint32 words[2] = { type, parts[0] };
+		skd_spirv_require(spirv, SKD_GEN_EXT_REPLICATED);
+		return skd_spirv_intern_constant(spirv, SKD_SPV_OP_CONSTANT_COMPOSITE_REPLICATE, words, 2);
+	} else if (count <= SKD_IR_LIMIT) {
+		SKDUint32 words[SKD_IR_LIMIT + 1];
+		words[0] = type;
+		skd_memory_copy(words + 1, parts, sizeof(SKDUint32) * count);
+		return skd_spirv_intern_constant(spirv, SKD_SPV_OP_CONSTANT_COMPOSITE, words, count + 1);
+	}
+	SKDArena* const scratch = skd_spirv_acquire(spirv);
+	SKDUint32* const words = skd_spirv_alloc_ids(spirv, scratch, count + 2);
+	const SKDUint32 id = skd_spirv_id(spirv);
 	words[0] = type;
-	skd_memory_copy(words + 1, parts, sizeof(SKDUint32) * count);
-	return skd_spirv_intern_constant(spirv, SKD_SPV_OP_CONSTANT_COMPOSITE, words, count + 1);
+	words[1] = id;
+	skd_memory_copy(words + 2, parts, sizeof(SKDUint32) * count);
+	skd_spirv_emit(spirv, SKD_SPIRV_GLOBALS, SKD_SPV_OP_CONSTANT_COMPOSITE, words, count + 2);
+	skd_spirv_release(spirv, scratch);
+	return id;
+}
+
+static SKDUint32 skd_spirv_construct(SKDSPIRV* spirv, SKDUint32 type, const SKDUint32* parts,
+                                     SKDLength count, SKDBool replicate)
+{
+	if (replicate && skd_spirv_can_replicate(spirv, parts, count)) {
+		skd_spirv_require(spirv, SKD_GEN_EXT_REPLICATED);
+		return skd_spirv_op(spirv, SKD_SPV_OP_COMPOSITE_CONSTRUCT_REPLICATE, type, parts, 1);
+	}
+	return skd_spirv_op(spirv, skd_spirv_code(CONSTRUCT), type, parts, count);
 }
 
 static SKDUint32 skd_spirv_workgroup_size(SKDSPIRV* spirv, SKDUint32 type) {
@@ -944,7 +1056,7 @@ static SKDUint32 skd_spirv_splat(SKDSPIRV* spirv, SKDUint32 type, SKDUint32 scal
 	}
 	return constant
 		? skd_spirv_constant_composite(spirv, type, parts, lanes)
-		: skd_spirv_op(spirv, skd_spirv_code(CONSTRUCT), type, parts, lanes);
+		: skd_spirv_construct(spirv, type, parts, lanes, true);
 }
 
 static SKDUint32 skd_spirv_convert_bool(SKDSPIRV* spirv, SKDUint32 id, const SKDType* type,
@@ -1033,7 +1145,7 @@ static SKDSPIRVValue* skd_spirv_record_base(SKDSPIRV* spirv, SKDIRValue value, S
 {
 	const SKDSPIRVValue record = {
 		id, id, 0, (SKDUint32)skd_vec_length(spirv->indexes), 0, (SKDUint8)space, (SKDUint8)layout, 0,
-		0, 0, 0, 0
+		0, 0, 0, 0, 0
 	};
 	spirv->values[value] = record;
 	return &spirv->values[value];
@@ -1081,7 +1193,7 @@ static SKDUint32 skd_spirv_dot4(SKDSPIRV* spirv, const SKDIRInst* inst, SKDUint3
 static void skd_spirv_splat_operands(SKDSPIRV* spirv, const SKDIRInst* inst, SKDUint32* ids,
                                      SKDLength keep)
 {
-	const SKDLength first = skd_ir_is_typed(skd_ir_opcode(inst));
+	const SKDLength first = skd_ir_names_type(skd_ir_opcode(inst));
 	const SKDLength count = skd_slice_length(skd_ir_operands(inst));
 	const SKDIRValue result = skd_ir_result(inst);
 	const SKDType* const type = skd_spirv_type_of(spirv, result);
@@ -1180,10 +1292,10 @@ static SKDUint32 skd_spirv_convert(SKDSPIRV* spirv, const SKDType* to, const SKD
 
 static SKDUint32 skd_spirv_derivative(SKDSPIRV* spirv, const SKDIRInst* inst, const SKDType* type) {
 	const SKDUint32 lanes = skd_type_lanes(type);
-	const SKDType f32 = skd_type_scalar(SKD_SCALAR_KIND_FLOAT, 32);
-	SKDSequentialType vector;
-	skd_type_sequential(&vector, SKD_TYPE_KIND_VECTOR, &f32, lanes);
-	const SKDType* const single = lanes == 1 ? &f32 : &vector.type;
+	const SKDTypeCounted vector = {
+		{ SKD_TYPE_KIND_VECTOR, 0, 0, 0 }, &SKD_TYPE_F32, SKD_NULLPTR, lanes
+	};
+	const SKDType* const single = lanes == 1 ? &SKD_TYPE_F32 : &vector.base;
 	const SKDUint32 value = skd_spirv_operand(spirv, inst, 0);
 	const SKDUint32 wide = skd_spirv_type(spirv, single, SKD_SPV_NO_LAYOUT);
 	const SKDUint32 cast = skd_spirv_convert(spirv, single, type, value);
@@ -1196,19 +1308,19 @@ static SKDSPIRVIndex skd_spirv_index_of(SKDSPIRV* spirv, const SKDIRInst* inst, 
 	const SKDIRValue value = skd_ir_index(inst, at);
 	if (!skd_ir_is_literal_at(inst, at)) {
 		const SKDUint32 type = skd_spirv_value_type(spirv, value);
-		return skd_agg(SKDSPIRVIndex){ 0, spirv->values[value].id, type };
+		return skd_agg(SKDSPIRVIndex){ 0, spirv->values[value].id, type, 0 };
 	}
 	const SKDType* const type = skd_type_nonref(skd_spirv_operand_type(spirv, inst, 0));
-	const SKDUint64 length = skd_type_unsized(type) ? 0x100000000u : skd_type_length(type);
+	const SKDUint64 length = skd_type_is_unsized(type) ? 0x100000000u : skd_type_length(type);
 	const SKDIRLiteral literal =
 		skd_ir_operand_literal(spirv->base.module, spirv->base.function, inst, at);
-	SKDScalarType scalar = skd_type_underlying(literal.type)->as.scalar;
+	SKDScalarType scalar = skd_type_scalar_of(literal.type);
 	scalar.kind = SKD_SCALAR_KIND_UINT;
 	if (literal.imm < length) {
-		return skd_agg(SKDSPIRVIndex){ 1, (SKDUint32)literal.imm, 0 };
+		return skd_agg(SKDSPIRVIndex){ 1, (SKDUint32)literal.imm, 0, 0 };
 	}
 	const SKDUint32 id = skd_spirv_imm(spirv, scalar, literal.imm);
-	return skd_agg(SKDSPIRVIndex){ 0, id, skd_spirv_scalar(spirv, scalar, SKD_SPV_NO_LAYOUT) };
+	return skd_agg(SKDSPIRVIndex){ 0, id, skd_spirv_scalar(spirv, scalar, SKD_SPV_NO_LAYOUT), 0 };
 }
 
 static void skd_spirv_block(SKDSPIRV* spirv, const SKDIRBlock* block, SKDLength from);
@@ -1329,23 +1441,11 @@ static SKDLength skd_spirv_splat_end(SKDIROpcode opcode) {
 	}
 }
 
-static SKDBool skd_spirv_is_constant(const SKDSPIRV* spirv, const SKDIRInst* inst,
-                                     const SKDType* type)
-{
-	const SKDIRValues operands = skd_ir_operands(inst);
-	for skd_slice_enumerate(i, operands) {
-		if (!skd_ir_is_literal_at(inst, i) && !spirv->values[skd_slice_load(operands, i)].constant) {
-			return false;
-		}
-	}
-	return skd_slice_length(operands) == skd_type_length(type);
-}
-
 static SKDUint32 skd_spirv_expression(SKDSPIRV* spirv, const SKDIRInst* inst) {
 	const SKDIROpcode opcode = skd_ir_opcode(inst);
 	const SKDType* const type = skd_spirv_type_of(spirv, skd_ir_result(inst));
 	const SKDUint32 id = skd_spirv_type(spirv, type, SKD_SPV_NO_LAYOUT);
-	const SKDLength count = skd_slice_length(skd_ir_operands(inst)) - skd_ir_is_typed(opcode);
+	const SKDLength count = skd_slice_length(skd_ir_operands(inst)) - skd_ir_names_type(opcode);
 	const SKDUint32 code = SKD_SPIRV_OPCODES[opcode].code;
 	SKDUint32 operands[SKD_IR_LIMIT + 1];
 	switch (opcode) {
@@ -1404,19 +1504,73 @@ static SKDUint32 skd_spirv_expression(SKDSPIRV* spirv, const SKDIRInst* inst) {
 	default: break;
 	}
 	skd_spirv_splat_operands(spirv, inst, operands, skd_spirv_splat_end(opcode));
-	if (opcode == SKD_IR_CONSTRUCT && skd_spirv_is_constant(spirv, inst, type)) {
+	if (skd_gen_is_constant(inst, spirv->constants) && count == skd_type_length(type)) {
 		// construct($1, $2) -> OpConstantComposite of $1 and $2
-		spirv->values[skd_ir_result(inst)].constant = true;
+		spirv->constants[skd_ir_result(inst)] = true;
 		return skd_spirv_constant_composite(spirv, id, operands, count);
 	} else if (SKD_SPIRV_OPCODES[opcode].number != 0) {
 		const SKDGenExtension set = SKD_SPIRV_OPCODES[opcode].extension;
 		const SKDUint32 number = skd_spirv_number(spirv, opcode);
 		return skd_spirv_ext_inst(spirv, set, id, number, operands, count);
 	} else if (code == 0) {
-		const SKDString name = skd_ir_opcode_name(opcode);
+		const SKDString name = SKD_IR_OPCODES[opcode].name;
 		return skd_spirv_fail(spirv, "the SPIR-V target does not have '{}'", name);
+	} else if (opcode == SKD_IR_CONSTRUCT) {
+		return skd_spirv_construct(spirv, id, operands, count, count == skd_type_length(type));
 	}
 	return skd_spirv_decorate_math(spirv, code, skd_spirv_op(spirv, code, id, operands, count));
+}
+
+static SKDUint32 skd_spirv_constant_data(SKDSPIRV* spirv, const SKDType* type, SKDIRImms data,
+                                         SKDLength* cursor)
+{
+	const SKDType* const elem = skd_type_elem(type);
+	if (!spirv->base.options->vk_shader_constant_data || !spirv->environment->vulkan || !elem) {
+		return 0;
+	}
+	const SKDType* const under = skd_type_underlying(elem);
+	if (under->kind != SKD_TYPE_KIND_SCALAR) {
+		return 0;
+	}
+	const SKDScalarType scalar = skd_type_scalar_of(under);
+	if (scalar.kind != SKD_SCALAR_KIND_SINT && scalar.kind != SKD_SCALAR_KIND_UINT) {
+		return 0;
+	}
+	const SKDLength count = skd_type_length(type);
+	const SKDLength n_words = (count * scalar.bits + 31) / 32;
+	if (count == 0 || n_words + 2 >= SKD_SPIRV_WORD_LIMIT) {
+		return 0;
+	}
+	const SKDUint64 mask = scalar.bits == 64 ? ~0ull : (1ull << scalar.bits) - 1;
+	const SKDUint64 first = skd_slice_load(data, *cursor) & mask;
+	SKDBool same = true;
+	for (SKDLength i = 1; i < count; i++) {
+		if ((skd_slice_load(data, *cursor + i) & mask) != first) {
+			same = false;
+			break;
+		}
+	}
+	if (same && (first == 0 || (count > 1 && spirv->base.options->vk_shader_replicated_composites))) {
+		return 0;
+	}
+	SKDArena* const scratch = skd_spirv_acquire(spirv);
+	SKDUint32* const words = skd_spirv_alloc_ids(spirv, scratch, n_words + 2);
+	words[0] = skd_spirv_type(spirv, type, SKD_SPV_NO_LAYOUT);
+	const SKDUint32 id = words[1] = skd_spirv_id(spirv);
+	for (SKDLength i = 0; i < count; i++) {
+		const SKDUint64 value = skd_slice_load(data, (*cursor)++) & mask;
+		if (scalar.bits == 64) {
+			words[2 + i * 2] = (SKDUint32)value;
+			words[2 + i * 2 + 1] = (SKDUint32)(value >> 32);
+		} else {
+			const SKDLength bit = i * scalar.bits;
+			words[2 + bit / 32] |= (SKDUint32)value << (bit % 32);
+		}
+	}
+	skd_spirv_require(spirv, SKD_GEN_EXT_CONSTANT_DATA);
+	skd_spirv_emit(spirv, SKD_SPIRV_GLOBALS, SKD_SPV_OP_CONSTANT_DATA, words, n_words + 2);
+	skd_spirv_release(spirv, scratch);
+	return id;
 }
 
 // Rebuild the flat data of a constant global into one composite. Every scalar is listed in order
@@ -1426,17 +1580,21 @@ static SKDUint32 skd_spirv_initializer(SKDSPIRV* spirv, const SKDType* type, SKD
 {
 	type = skd_type_underlying(type);
 	if (type->kind == SKD_TYPE_KIND_SCALAR) {
-		return skd_spirv_imm(spirv, type->as.scalar, skd_slice_load(data, (*cursor)++));
+		const SKDScalarType scalar = skd_type_scalar_of(type);
+		return skd_spirv_imm(spirv, scalar, skd_slice_load(data, (*cursor)++));
+	}
+	const SKDUint32 packed = skd_spirv_constant_data(spirv, type, data, cursor);
+	if (packed != 0) {
+		return packed;
 	}
 	const SKDLength count = skd_type_length(type);
+	const SKDUint32 type_id = skd_spirv_type(spirv, type, SKD_SPV_NO_LAYOUT);
 	SKDArena* const scratch = skd_spirv_acquire(spirv);
-	SKDUint32* const parts = skd_spirv_alloc_ids(spirv, scratch, count + 2);
-	parts[0] = skd_spirv_type(spirv, type, SKD_SPV_NO_LAYOUT);
+	SKDUint32* const parts = skd_spirv_alloc_ids(spirv, scratch, count);
 	for (SKDLength i = 0; i < count; i++) {
-		parts[i + 2] = skd_spirv_initializer(spirv, skd_type_member(type, i), data, cursor);
+		parts[i] = skd_spirv_initializer(spirv, skd_type_member(type, i), data, cursor);
 	}
-	const SKDUint32 id = parts[1] = skd_spirv_id(spirv);
-	skd_spirv_emit(spirv, SKD_SPIRV_GLOBALS, SKD_SPV_OP_CONSTANT_COMPOSITE, parts, count + 2);
+	const SKDUint32 id = skd_spirv_constant_composite(spirv, type_id, parts, count);
 	skd_spirv_release(spirv, scratch);
 	return id;
 }
@@ -1444,7 +1602,10 @@ static SKDUint32 skd_spirv_initializer(SKDSPIRV* spirv, const SKDType* type, SKD
 static SKDUint32 skd_spirv_variable(SKDSPIRV* spirv, SKDUint32 space, SKDUint32 pointee,
                                     SKDUint32 initializer)
 {
-	const SKDUint32 id = skd_spirv_id(spirv);
+	const SKDBool io = space == SKD_SPV_INPUT || space == SKD_SPV_OUTPUT;
+	const SKDUint32 id = io && spirv->io_count < SKD_SPIRV_INTERFACES
+		? spirv->io_first + spirv->io_count++
+		: skd_spirv_id(spirv);
 	const SKDUint32 words[4] = { skd_spirv_pointer(spirv, space, pointee), id, space, initializer };
 	skd_spirv_emit(spirv, SKD_SPIRV_GLOBALS, SKD_SPV_OP_VARIABLE, words, initializer ? 4 : 3);
 	return id;
@@ -1473,7 +1634,6 @@ static SKDUint32 skd_spirv_global(SKDSPIRV* spirv, SKDUint32 index, SKDUint32* s
 }
 
 // Write the access chain of a pointer. Its indexes can be written as they are made since constants
-// go to a section of their own.
 static void skd_spirv_chain(SKDSPIRV* spirv, SKDIRValue value) {
 	SKDSPIRVValue* const record = &spirv->values[value];
 	const SKDType* const type = skd_type_nonref(skd_spirv_type_of(spirv, value));
@@ -1482,19 +1642,21 @@ static void skd_spirv_chain(SKDSPIRV* spirv, SKDIRValue value) {
 	const SKDUint32 chain = skd_spirv_id(spirv);
 	const SKDUint32 head[3] = { pointer, chain, record->base };
 	const SKDUint32 opcode = (record->count + 4) << 16 | SKD_SPV_OP_ACCESS_CHAIN;
+	SKDUint32 at = record->last;
 	skd_spirv_push_word(spirv, SKD_SPIRV_BODY, opcode);
 	skd_spirv_push_words(spirv, SKD_SPIRV_BODY, head, 3);
+	const SKDLength start = skd_vec_length(spirv->sections[SKD_SPIRV_BODY]);
+	skd_vec_resize(spirv->base.ctx, spirv->sections[SKD_SPIRV_BODY], start + record->count);
+	for (SKDUint32 i = record->count; i-- > 0;) {
+		spirv->sections[SKD_SPIRV_BODY][start + i] = at;
+		at = spirv->indexes[at].parent - 1;
+	}
 	for (SKDUint32 n = record->count, i = 0; i < n; i++) {
-		const SKDSPIRVIndex index = spirv->indexes[record->first + i];
+		const SKDSPIRVIndex index = spirv->indexes[spirv->sections[SKD_SPIRV_BODY][start + i]];
 		const SKDUint32 id = index.literal ? skd_spirv_constant_u32(spirv, index.value) : index.value;
-		skd_spirv_push_word(spirv, SKD_SPIRV_BODY, id);
+		spirv->sections[SKD_SPIRV_BODY][start + i] = id;
 	}
 	record->id = chain;
-}
-
-static SKDBool skd_spirv_has_descriptor_heap(const SKDSPIRV* spirv) {
-	return spirv->environment->vulkan && spirv->version >= 120
-	    && spirv->base.options->vk_descriptor_heap;
 }
 
 // access(access p, i), j -> OpAccessChain p, i, j, with no chain for the inner access when only
@@ -1507,16 +1669,14 @@ static void skd_spirv_access(SKDSPIRV* spirv, const SKDIRInst* inst) {
 		skd_spirv_operand(spirv, inst, 0);
 		return;
 	}
-	const SKDSPIRVIndex index = skd_spirv_index_of(spirv, inst, 1);
+	SKDSPIRVIndex index = skd_spirv_index_of(spirv, inst, 1);
 	const SKDSPIRVValue record = {
 		0, pointer.base, 0, (SKDUint32)skd_vec_length(spirv->indexes), pointer.count + 1,
-		pointer.space, pointer.layout, 0, spirv->values[result].chain, spirv->values[result].read, 0, 0
+		pointer.space, pointer.layout, spirv->values[result].chain, spirv->values[result].read, 0, 0, 0,
+		0
 	};
+	index.parent = pointer.count != 0 ? pointer.last + 1 : 0;
 	spirv->values[result] = record;
-	for (SKDUint32 n = pointer.count, i = 0; i < n; i++) {
-		const SKDSPIRVIndex copy = spirv->indexes[pointer.first + i];
-		skd_vec_push(ctx, spirv->indexes, copy);
-	}
 	skd_vec_push(ctx, spirv->indexes, index);
 	if (record.chain) {
 		skd_spirv_chain(spirv, result);
@@ -1574,94 +1734,82 @@ static SKDUint32 skd_spirv_heap(SKDSPIRV* spirv, SKDUint32 element, SKDUint32 in
 	return skd_spirv_op3(spirv, SKD_SPV_OP_UNTYPED_ACCESS_CHAIN, untyped, array, heap, index);
 }
 
-static SKDUint32 skd_spirv_handle(SKDSPIRV* spirv, SKDIRValue value, const SKDType* whole,
-                                  SKDBool wide, SKDBool heap, SKDBool sample)
-{
+static SKDBool skd_spirv_is_combined(const SKDSPIRV* spirv, SKDIRValue value) {
 	const SKDSPIRVValue* const record = &spirv->values[value];
-	const SKDBool nonuniform = skd_bitset_test(&spirv->nonuniform, value);
-	const SKDBool storage = whole->as.image.kind == SKD_IMAGE_STORAGE;
-	const SKDUint32 image = skd_spirv_image(spirv, whole, 0);
+	const SKDType* const type = skd_spirv_type_of(spirv, value);
+	const SKDImageKind kind = (SKDImageKind)skd_type_as_image(type)->image_kind;
+	return kind != SKD_IMAGE_STORAGE && !record->joined
+	    && (kind == SKD_IMAGE_SAMPLED || !spirv->environment->vulkan)
+	    && (record->base || skd_spirv_stores_combined(spirv));
+}
+
+// Load the descriptor of 'binding' in set 3, or in the heap, from the index in the data of 'value'.
+// Sampler indices are in lane 2 and other indices are in lane 0.
+static SKDUint32 skd_spirv_indexed(SKDSPIRV* spirv, SKDIRValue value, SKDUint32 element,
+                                   SKDUint32 binding)
+{
 	const SKDUint32 word = skd_spirv_int(spirv, 32, false);
-	if (!spirv->environment->vulkan) {
-		const SKDUint32 lanes[4] = { record->id, record->id, 0, 1 };
-		const SKDUint32 pair = skd_spirv_vector(spirv, word, 2);
-		const SKDUint32 handle = wide
-			? skd_spirv_op(spirv, SKD_SPV_OP_VECTOR_SHUFFLE, pair, lanes, 4)
-			: record->id;
-		spirv->bindless = true;
-		skd_spirv_require(spirv, SKD_GEN_EXT_BINDLESS);
-		if (storage) {
-			return skd_spirv_op1(spirv, SKD_SPV_OP_CONVERT_U_TO_IMAGE, image, handle);
-		}
-		const SKDUint32 sampled =
-			skd_spirv_intern_type(spirv, SKD_SPV_OP_TYPE_SAMPLED_IMAGE, &image, 1);
-		const SKDUint32 sampled_image =
-			skd_spirv_op1(spirv, SKD_SPV_OP_CONVERT_U_TO_SAMPLED, sampled, handle);
-		return sample ? sampled_image : skd_spirv_op1(spirv, SKD_SPV_OP_IMAGE, image, sampled_image);
-	}
-	const SKDBool bound = record->sampler != 0;
-	const SKDBool combined =
-		wide && !bound && !heap && spirv->base.options->vk_combined_image_samplers;
-	const SKDUint32 element = combined
-		? skd_spirv_intern_type(spirv, SKD_SPV_OP_TYPE_SAMPLED_IMAGE, &image, 1)
-		: image;
-	const SKDUint32 index = skd_spirv_composite_extract(spirv, word, record->id, 0);
-	const SKDUint32 binding = storage
-		? 1
-		: (combined ? 3 : 0);
-	const SKDUint32 pointer = heap
-		? skd_spirv_heap(spirv, element, index, false)
+	const SKDUint32 lane = binding == 2 ? 2 : 0;
+	const SKDUint32 index = skd_spirv_composite_extract(spirv, word, spirv->values[value].id, lane);
+	const SKDUint32 pointer = skd_spirv_has_descriptor_heap(spirv)
+		? skd_spirv_heap(spirv, element, index, binding == 2)
 		: skd_spirv_descriptor_array(spirv, element, binding, index);
 	const SKDUint32 loaded = skd_spirv_op1(spirv, SKD_SPV_OP_LOAD, element, pointer);
-	if (nonuniform) {
+	if (skd_bitset_test(&spirv->nonuniform, value)) {
 		skd_spirv_require(spirv, SKD_GEN_EXT_NON_UNIFORM);
-		skd_spirv_require(spirv, storage ? SKD_GEN_EXT_STORAGE_INDEXING : SKD_GEN_EXT_SAMPLED_INDEXING);
+		const SKDGenExtension indexing = binding == 1
+			? SKD_GEN_EXT_STORAGE_INDEXING
+			: SKD_GEN_EXT_SAMPLED_INDEXING;
+		skd_spirv_require(spirv, indexing);
 		skd_spirv_decorate(spirv, pointer, SKD_SPV_NON_UNIFORM, 0, 0);
 		skd_spirv_decorate(spirv, loaded, SKD_SPV_NON_UNIFORM, 0, 0);
 	}
-	if (sample == combined) {
-		return loaded;
-	} else if (combined) {
-		return skd_spirv_op1(spirv, SKD_SPV_OP_IMAGE, image, loaded);
-	}
+	return loaded;
+}
+
+static SKDUint32 skd_spirv_part(SKDSPIRV* spirv, SKDIRValue value, SKDUint32 element,
+                                SKDUint32 root, SKDUint32 binding)
+{
+	return root
+		? skd_spirv_op1(spirv, SKD_SPV_OP_LOAD, element, root)
+		: skd_spirv_indexed(spirv, value, element, binding);
+}
+
+static SKDUint32 skd_spirv_gl_handle(SKDSPIRV* spirv, SKDIRValue value, SKDUint32 opcode,
+                                     SKDUint32 type)
+{
+	const SKDUint32 id = spirv->values[value].id;
+	const SKDUint32 lanes[4] = { id, id, 0, 1 };
+	const SKDUint32 pair = skd_spirv_vector(spirv, skd_spirv_int(spirv, 32, false), 2);
+	const SKDUint32 handle = skd_type_is_sampled(skd_spirv_type_of(spirv, value))
+		? skd_spirv_op(spirv, SKD_SPV_OP_VECTOR_SHUFFLE, pair, lanes, 4)
+		: id;
+	spirv->bindless = true;
+	skd_spirv_require(spirv, SKD_GEN_EXT_BINDLESS);
+	return skd_spirv_op1(spirv, opcode, type, handle);
+}
+
+static SKDUint32 skd_spirv_combined_of(SKDSPIRV* spirv, SKDIRValue value, SKDUint32 image) {
 	const SKDUint32 sampled = skd_spirv_intern_type(spirv, SKD_SPV_OP_TYPE_SAMPLED_IMAGE, &image, 1);
-	const SKDUint32 type = skd_spirv_intern_type(spirv, SKD_SPV_OP_TYPE_SAMPLER, SKD_NULLPTR, 0);
-	if (bound) {
-		const SKDUint32 state = skd_spirv_op1(spirv, SKD_SPV_OP_LOAD, type, record->sampler);
-		return skd_spirv_op2(spirv, SKD_SPV_OP_SAMPLED_IMAGE, sampled, loaded, state);
+	const SKDUint32 root = spirv->values[value].base;
+	if (!root && !spirv->environment->vulkan) {
+		return skd_spirv_gl_handle(spirv, value, SKD_SPV_OP_CONVERT_U_TO_SAMPLED, sampled);
 	}
-	const SKDUint32 slot = skd_spirv_composite_extract(spirv, word, record->id, 2);
-	const SKDUint32 chain = heap
-		? skd_spirv_heap(spirv, type, slot, true)
-		: skd_spirv_descriptor_array(spirv, type, 2, slot);
-	const SKDUint32 sampler = skd_spirv_op1(spirv, SKD_SPV_OP_LOAD, type, chain);
-	if (nonuniform) {
-		skd_spirv_decorate(spirv, chain, SKD_SPV_NON_UNIFORM, 0, 0);
-		skd_spirv_decorate(spirv, sampler, SKD_SPV_NON_UNIFORM, 0, 0);
-	}
-	return skd_spirv_op2(spirv, SKD_SPV_OP_SAMPLED_IMAGE, sampled, loaded, sampler);
+	return skd_spirv_part(spirv, value, sampled, root, 3);
 }
 
 static SKDUint32 skd_spirv_image_of(SKDSPIRV* spirv, SKDIRValue value) {
 	const SKDSPIRVValue* const record = &spirv->values[value];
 	const SKDType* const type = skd_spirv_type_of(spirv, value);
-	SKDType whole = *type;
-	const SKDBool combined = type->as.image.kind == SKD_IMAGE_SAMPLED
-		? !record->sampler
-		: type->as.image.kind == SKD_IMAGE_TEXTURE && !spirv->environment->vulkan;
-	whole.as.image.kind = combined
-		? SKD_IMAGE_SAMPLED
-		: (type->as.image.kind == SKD_IMAGE_STORAGE ? SKD_IMAGE_STORAGE : SKD_IMAGE_TEXTURE);
-	if (!record->base) {
-		const SKDBool wide = skd_type_is_sampled(type);
-		const SKDBool heap = skd_spirv_has_descriptor_heap(spirv);
-		return skd_spirv_handle(spirv, value, &whole, wide, heap, false);
+	const SKDBool storage = skd_type_is_image(type);
+	const SKDUint32 image = skd_spirv_image(spirv, type, record->format, record->depth);
+	if (skd_spirv_is_combined(spirv, value)) {
+		const SKDUint32 sampled = skd_spirv_combined_of(spirv, value, image);
+		return skd_spirv_op1(spirv, SKD_SPV_OP_IMAGE, image, sampled);
+	} else if (!record->base && !spirv->environment->vulkan) {
+		return skd_spirv_gl_handle(spirv, value, SKD_SPV_OP_CONVERT_U_TO_IMAGE, image);
 	}
-	const SKDUint32 opaque = skd_spirv_opaque(spirv, &whole, record->format);
-	const SKDUint32 image = skd_spirv_op1(spirv, SKD_SPV_OP_LOAD, opaque, record->base);
-	return combined
-		? skd_spirv_op1(spirv, SKD_SPV_OP_IMAGE, skd_spirv_image(spirv, &whole, 0), image)
-		: image;
+	return skd_spirv_part(spirv, value, image, record->base, storage);
 }
 
 static void skd_spirv_texel(SKDSPIRV* spirv, const SKDIRInst* inst) {
@@ -1672,16 +1820,16 @@ static void skd_spirv_texel(SKDSPIRV* spirv, const SKDIRInst* inst) {
 	const SKDType* const type = skd_spirv_type_of(spirv, source);
 	const SKDUint32 image = skd_spirv_image_of(spirv, source);
 	const SKDUint32 coordinate = skd_spirv_operand(spirv, inst, 1);
-	const SKDBool ms = type->as.image.multisampled;
-	const SKDBool fetch = type->as.image.kind != SKD_IMAGE_STORAGE;
-	const SKDType i32 = skd_type_scalar(SKD_SCALAR_KIND_SINT, 32);
+	const SKDBool ms = skd_type_is_multisampled(type);
+	const SKDBool fetch = !skd_type_is_image(type);
+	const SKDType* const i32 = &SKD_TYPE_I32;
 	SKDUint32 sample = 0;
 	if (ms || (!store && n_operands == 3)) {
 		const SKDType* const from = skd_spirv_operand_type(spirv, inst, n_operands - 1);
 		const SKDUint32 value = skd_spirv_operand(spirv, inst, n_operands - 1);
-		sample = skd_spirv_convert(spirv, &i32, from, value);
+		sample = skd_spirv_convert(spirv, i32, from, value);
 	} else if (fetch) {
-		sample = skd_spirv_constant(spirv, i32.as.scalar, 0);
+		sample = skd_spirv_constant(spirv, SKD_TYPE_I32_.scalar, 0);
 	}
 	const SKDUint32 mask = ms ? SKD_SPV_SAMPLE : SKD_SPV_LOD;
 	skd_spirv_mark_access(spirv, variable, store ? 2 : 1);
@@ -1732,24 +1880,19 @@ static void skd_spirv_sample(SKDSPIRV* spirv, const SKDIRInst* inst) {
 	const SKDUint32 code = SKD_SPIRV_OPCODES[opcode].code;
 	const SKDBool sparse = skd_ir_dense(opcode) != opcode;
 	const SKDSPIRVValue* const record = &spirv->values[source];
-	const SKDType* const whole = skd_spirv_type_of(spirv, source);
-	const SKDUint32 opaque = skd_spirv_opaque(spirv, whole, 0);
+	const SKDUint32 image =
+		skd_spirv_image(spirv, skd_spirv_type_of(spirv, source), record->format, record->depth);
 	SKDArray(SKDUint32, 10) words;
 	skd_array_init(words);
-	if (!record->base) {
-		const SKDBool heap = skd_spirv_has_descriptor_heap(spirv);
-		skd_array_push(words, skd_spirv_handle(spirv, source, whole, true, heap, true));
-	} else if (!record->sampler) {
-		skd_array_push(words, skd_spirv_op1(spirv, SKD_SPV_OP_LOAD, opaque, record->base));
+	if (skd_spirv_is_combined(spirv, source)) {
+		skd_array_push(words, skd_spirv_combined_of(spirv, source, image));
 	} else {
-		const SKDUint32 sampler =
-			skd_spirv_intern_type(spirv, SKD_SPV_OP_TYPE_SAMPLER, SKD_NULLPTR, 0);
-		SKDType texture = *whole;
-		texture.as.image.kind = SKD_IMAGE_TEXTURE;
-		const SKDUint32 id = skd_spirv_opaque(spirv, &texture, 0);
-		const SKDUint32 image = skd_spirv_op1(spirv, SKD_SPV_OP_LOAD, id, record->base);
-		const SKDUint32 state = skd_spirv_op1(spirv, SKD_SPV_OP_LOAD, sampler, record->sampler);
-		skd_array_push(words, skd_spirv_op2(spirv, SKD_SPV_OP_SAMPLED_IMAGE, opaque, image, state));
+		const SKDUint32 sampled =
+			skd_spirv_intern_type(spirv, SKD_SPV_OP_TYPE_SAMPLED_IMAGE, &image, 1);
+		const SKDUint32 type = skd_spirv_intern_type(spirv, SKD_SPV_OP_TYPE_SAMPLER, SKD_NULLPTR, 0);
+		const SKDUint32 texture = skd_spirv_part(spirv, source, image, record->base, 0);
+		const SKDUint32 state = skd_spirv_part(spirv, source, type, record->sampler, 2);
+		skd_array_push(words, skd_spirv_op2(spirv, SKD_SPV_OP_SAMPLED_IMAGE, sampled, texture, state));
 	}
 	skd_array_push(words, skd_spirv_operand(spirv, inst, 1));
 	if (opcode == SKD_IR_QUERYLOD) {
@@ -1822,7 +1965,7 @@ static void skd_spirv_call(SKDSPIRV* spirv, const SKDIRInst* inst) {
 		const SKDType* const param = skd_slice_load(params, i);
 		const SKDSPIRVValue* const pointer = &spirv->values[skd_ir_index(inst, i + 1)];
 		copies[i] = 0;
-		if (param->kind != SKD_TYPE_KIND_REFERENCE || pointer->count == 0) {
+		if (param->kind != SKD_TYPE_KIND_REF || pointer->count == 0) {
 			skd_array_push(words, skd_spirv_operand(spirv, inst, i + 1));
 			continue;
 		}
@@ -1994,7 +2137,7 @@ static void skd_spirv_return(SKDSPIRV* spirv, const SKDIRInst* inst) {
 		const SKDType* const result = skd_type_underlying(skd_spirv_operand_type(spirv, inst, 0));
 		const SKDUint32 composite = skd_spirv_operand(spirv, inst, 0);
 		for skd_slice_enumerate(i, spirv->base.entry->outputs) {
-			const SKDType* const field = skd_slice_load(result->parts, i);
+			const SKDType* const field = skd_type_member(result, i);
 			const SKDUint32 type = skd_spirv_type(spirv, field, SKD_SPV_NO_LAYOUT);
 			const SKDUint32 part = skd_spirv_composite_extract(spirv, type, composite, i);
 			skd_spirv_emit2(spirv, SKD_SPIRV_BODY, SKD_SPV_OP_STORE, spirv->outputs[i], part);
@@ -2043,7 +2186,7 @@ static SKDUint32 skd_spirv_subgroup(SKDSPIRV* spirv, const SKDIRInst* inst) {
 	const SKDIRValue result = skd_ir_result(inst);
 	const SKDUint32 type = skd_spirv_value_type(spirv, result);
 	const SKDIROpcode opcode = skd_ir_opcode(inst);
-	const SKDString name = skd_ir_opcode_name(opcode);
+	const SKDString name = SKD_IR_OPCODES[opcode].name;
 	const SKDLength n_operands = skd_slice_length(skd_ir_operands(inst));
 	const SKDBool scan = skd_ir_is_scan(opcode);
 	const SKDBool clustered = scan && n_operands == 3;
@@ -2062,7 +2205,7 @@ static SKDUint32 skd_spirv_subgroup(SKDSPIRV* spirv, const SKDIRInst* inst) {
 	if (scan || opcode == SKD_IR_SIMDBALLOTCOUNT) {
 		skd_array_push(words, clustered ? 3 : skd_ir_index(inst, 1));
 	}
-	for (SKDLength i = skd_ir_is_typed(opcode); i < n_operands; i++) {
+	for (SKDLength i = skd_ir_names_type(opcode); i < n_operands; i++) {
 		const SKDBool fixed = skd_ir_is_fixed(opcode, i);
 		if (fixed && opcode != SKD_IR_QUADSWAP && i != 2) {
 			continue;
@@ -2100,7 +2243,7 @@ static void skd_spirv_texel_pointer(SKDSPIRV* spirv, const SKDIRInst* inst) {
 
 static void skd_spirv_atomic(SKDSPIRV* spirv, const SKDIRInst* inst) {
 	const SKDIROpcode opcode = skd_ir_opcode(inst);
-	const SKDString name = skd_ir_opcode_name(opcode);
+	const SKDString name = SKD_IR_OPCODES[opcode].name;
 	const SKDUint32 code = SKD_SPIRV_OPCODES[opcode].code;
 	const SKDIRValue result = skd_ir_result(inst);
 	const SKDLength n_operands = skd_slice_length(skd_ir_operands(inst));
@@ -2291,25 +2434,20 @@ static void skd_spirv_inst(SKDSPIRV* spirv, const SKDIRInst* inst, SKDIROpcode a
 		const SKDSPIRVValue texture = spirv->values[skd_ir_index(inst, 0)];
 		const SKDSPIRVValue sampler = spirv->values[skd_slice_load(operands, 1)];
 		const SKDUint32 word = skd_spirv_int(spirv, 32, false);
-		SKDUint32 parts[4];
-		if (texture.base && !sampler.base) {
-			skd_spirv_fail(spirv,
-				"a texture bound to the entry point cannot be combined with a stored sampler");
-		} else if (sampler.base) {
-			spirv->values[result] = texture;
-			spirv->values[result].sampler = sampler.base;
-			break;
-		} else if (spirv->base.options->vk_combined_image_samplers
-		        && !skd_spirv_has_descriptor_heap(spirv))
-		{
-			skd_spirv_fail(spirv, "combined image samplers cannot be joined in the shader");
-		}
-		parts[0] = skd_spirv_composite_extract(spirv, word, texture.id, 0);
-		parts[1] = skd_spirv_composite_extract(spirv, word, texture.id, 1);
-		parts[2] = skd_spirv_composite_extract(spirv, word, sampler.id, 0);
-		parts[3] = skd_spirv_composite_extract(spirv, word, sampler.id, 1);
+		const SKDUint32 zero = skd_spirv_constant_u32(spirv, 0);
 		const SKDUint32 type = skd_spirv_value_type(spirv, result);
-		spirv->values[result].id = skd_spirv_op(spirv, skd_spirv_code(CONSTRUCT), type, parts, 4);
+		SKDSPIRVValue* const record = &spirv->values[result];
+		SKDUint32 parts[4];
+		for (SKDUint32 i = 0; i < 2; i++) {
+			parts[i] = texture.base ? zero : skd_spirv_composite_extract(spirv, word, texture.id, i);
+			parts[i + 2] = sampler.base ? zero : skd_spirv_composite_extract(spirv, word, sampler.id, i);
+		}
+		record->id = skd_spirv_op(spirv, skd_spirv_code(CONSTRUCT), type, parts, 4);
+		record->base = texture.base;
+		record->sampler = sampler.base;
+		record->format = texture.format;
+		record->depth = texture.depth;
+		record->joined = 1;
 		break;
 	}
 	case SKD_IR_LOAD: {
@@ -2375,8 +2513,12 @@ static void skd_spirv_block(SKDSPIRV* spirv, const SKDIRBlock* block, SKDLength 
 		for (SKDLength n = skd_slice_length(block->insts), i = from; i < n; i++) {
 			const SKDIRInst* const inst = skd_slice_addr(block->insts, i)->inst;
 			const SKDIROpcode opcode = skd_ir_opcode(inst);
-			spirv->fast_math = SKD_SPIRV_OPCODES[opcode].math ? mode : spirv->fast_math_default;
-			spirv->fast = fast;
+			const SKDBool strict = skd_ir_is_invariant(&spirv->invariant, skd_ir_result(inst));
+			const SKDUint32 inst_mode = strict ? skd_spirv_fast_math(spirv, 0) : mode;
+			const SKDBool math = SKD_IR_OPCODES[opcode].kinds == SKD_KINDS_FLOAT;
+			spirv->preserve = spirv->preserve || strict;
+			spirv->fast_math = math ? inst_mode : spirv->fast_math_default;
+			spirv->fast = strict ? 0 : fast;
 			skd_spirv_inst(spirv, inst, after);
 			after = opcode == SKD_IR_IF || opcode == SKD_IR_LOOP
 				? opcode
@@ -2411,17 +2553,14 @@ static SKDBool skd_spirv_mark_uses(void* udata, SKDIRInst* inst) {
 	SKDUint64 parts = 0;
 	if (opcode == SKD_IR_SELECT) {
 		const SKDType* const type = skd_type_underlying(skd_ir_value_type(fn, skd_ir_result(inst)));
-		parts = type->kind == SKD_TYPE_KIND_SCALAR || type->kind == SKD_TYPE_KIND_VECTOR
-		     || skd_type_is_handle(type)
-			? 0
-			: type->nodes;
+		parts = skd_type_is_lane(type) || skd_type_is_handle(type) ? 0 : skd_type_nodes(type);
 	} else if (opcode == SKD_IR_LOAD || opcode == SKD_IR_STORE) {
 		const SKDType* const type = opcode == SKD_IR_STORE
 			? skd_spirv_operand_type(spirv, inst, 1)
 			: skd_type_underlying(skd_ir_value_type(fn, skd_ir_result(inst)));
 		const SKDIRValue pointer = skd_ir_index(inst, 0);
 		if (skd_spirv_is_aggregate(type) && skd_spirv_is_buffer(spirv, pointer)) {
-			parts = type->nodes;
+			parts = skd_type_nodes(type);
 		}
 	}
 	if (parts > SKD_CONST_LIMIT - spirv->n_constituents) {
@@ -2449,8 +2588,10 @@ static SKDBool skd_spirv_mark_uses(void* udata, SKDIRInst* inst) {
 static void skd_spirv_begin(SKDSPIRV* spirv, const SKDIRFunction* function) {
 	spirv->base.function = function;
 	skd_bitset_resize(spirv->base.ctx, &spirv->nonuniform, skd_slice_length(function->values));
-	skd_ir_find_nonuniform(spirv->base.module, function, &spirv->nonuniform);
+	skd_ir_find_nonuniform(spirv->base.module, function, &spirv->nonuniform, spirv->base.ctx);
+	spirv->invariant = skd_ir_invariant_values(function, spirv->base.ctx);
 	skd_vec_clear(spirv->values);
+	skd_vec_clear(spirv->constants);
 	skd_vec_clear(spirv->sections[SKD_SPIRV_HEAD]);
 	skd_vec_clear(spirv->sections[SKD_SPIRV_LOCALS]);
 	skd_vec_clear(spirv->sections[SKD_SPIRV_BODY]);
@@ -2459,6 +2600,7 @@ static void skd_spirv_begin(SKDSPIRV* spirv, const SKDIRFunction* function) {
 	skd_vec_clear(spirv->loops);
 	skd_vec_clear(spirv->labels);
 	skd_vec_resize(spirv->base.ctx, spirv->values, skd_slice_length(function->values));
+	skd_vec_resize(spirv->base.ctx, spirv->constants, skd_slice_length(function->values));
 	skd_ir_visit(function, skd_ir_body(function), skd_spirv_mark_uses, spirv);
 	const SKDUint32 n_slots = skd_ir_find_query_slots(spirv->base.ctx, function, &spirv->queries);
 	skd_vec_resize(spirv->base.ctx, spirv->query_slots, n_slots);
@@ -2468,6 +2610,7 @@ static void skd_spirv_begin(SKDSPIRV* spirv, const SKDIRFunction* function) {
 // Write the variables between the first label and the body.
 static void skd_spirv_finish(SKDSPIRV* spirv) {
 	skd_spirv_block(spirv, skd_ir_body(spirv->base.function), 0);
+	skd_release_scratch_bitset(spirv->base.ctx, &spirv->invariant);
 	skd_spirv_end(spirv, SKD_SPV_OP_FUNCTION_END, 0, 0);
 	for (SKDLength i = SKD_SPIRV_HEAD; i < SKD_SPIRV_SECTION_COUNT; i++) {
 		const SKDVec(SKDUint32) words = spirv->sections[i];
@@ -2485,6 +2628,11 @@ static void skd_spirv_open(SKDSPIRV* spirv) {
 	}
 }
 
+static const SKDUint32 SKD_SPIRV_INLINES[] = {
+#define SKD(name, text, spirv, ...) spirv,
+#include "tab/ir_inline.inl"
+};
+
 static void skd_spirv_function(SKDSPIRV* spirv, SKDUint32 function_id) {
 	const SKDIRFunction* const fn = skd_slice_load(spirv->base.module->functions, function_id);
 	const SKDTypes params = skd_type_params(fn->symbol.type);
@@ -2500,9 +2648,9 @@ static void skd_spirv_function(SKDSPIRV* spirv, SKDUint32 function_id) {
 		const SKDUint32 param_id = skd_spirv_id(spirv);
 		ids[i + 1] = param_id;
 		types[i + 1] = skd_spirv_type(spirv, param, SKD_SPV_NO_LAYOUT);
-		if (param->kind == SKD_TYPE_KIND_REFERENCE && skd_type_in(param, SKD_SPACE_IMAGE)) {
+		if (skd_type_in(param, SKD_SPACE_IMAGE)) {
 			skd_spirv_fail(spirv, "the SPIR-V target cannot pass texels to functions");
-		} else if (param->kind == SKD_TYPE_KIND_REFERENCE) {
+		} else if (param->kind == SKD_TYPE_KIND_REF) {
 			skd_spirv_record_base(spirv, arg, param_id, SKD_SPV_FUNCTION, SKD_SPV_NO_LAYOUT);
 		} else {
 			spirv->values[arg].id = param_id;
@@ -2510,7 +2658,7 @@ static void skd_spirv_function(SKDSPIRV* spirv, SKDUint32 function_id) {
 	}
 	const SKDUint32 id = spirv->functions[function_id];
 	const SKDUint32 signature = skd_spirv_intern_type(spirv, SKD_SPV_OP_TYPE_FUNCTION, types, count);
-	const SKDUint32 words[4] = { types[0], id, 0, signature };
+	const SKDUint32 words[4] = { types[0], id, SKD_SPIRV_INLINES[fn->inlining], signature };
 	skd_spirv_emit(spirv, SKD_SPIRV_HEAD, SKD_SPV_OP_FUNCTION, words, 4);
 	for (SKDLength i = 1; i < count; i++) {
 		skd_spirv_emit2(spirv, SKD_SPIRV_HEAD, SKD_SPV_OP_FUNCTION_PARAMETER, types[i], ids[i]);
@@ -2525,10 +2673,32 @@ static const SKDUint32 SKD_SPIRV_DEPTHS[] = {
 #include "tab/ir_depth.inl"
 };
 
-static const SKDUint32 SKD_SPIRV_INTERPOLATIONS[] = {
-#define SKD(name, text, glsl, spirv, ...) spirv,
+typedef struct SKDSPIRVInterpolation SKDSPIRVInterpolation;
+
+struct SKDSPIRVInterpolation {
+	SKDUint32       decoration; // or 0 for none
+	SKDGenExtension extension;
+};
+
+static const SKDSPIRVInterpolation SKD_SPIRV_INTERPOLATIONS[] = {
+#define SKD(name, text, glsl, spirv, air, sampled, extension, ...) \
+	{ spirv, SKD_GEN_EXT_##extension },
 #include "tab/ir_interpolate.inl"
 };
+
+static const SKDSPIRVInterpolation SKD_SPIRV_SAMPLINGS[] = {
+#define SKD(name, text, glsl, spirv, air, extension) { spirv, SKD_GEN_EXT_##extension },
+#include "tab/ir_sampling.inl"
+};
+
+static void skd_spirv_decorate_interpolation(SKDSPIRV* spirv, SKDUint32 id,
+                                             SKDSPIRVInterpolation mode)
+{
+	if (mode.decoration != 0) {
+		skd_spirv_require(spirv, mode.extension);
+		skd_spirv_decorate(spirv, id, mode.decoration, 0, 0);
+	}
+}
 
 // SPIR-V builtins in OpenGL and Vulkan.
 static const struct {
@@ -2556,7 +2726,7 @@ static SKDUint32 skd_spirv_interface_variable(SKDSPIRV* spirv, SKDUint32 space, 
 {
 	const SKDUint32 pointee = skd_spirv_type(spirv, type, SKD_SPV_NO_LAYOUT);
 	const SKDUint32 id = skd_spirv_variable(spirv, space, pointee, 0);
-	skd_vec_push(spirv->base.ctx, spirv->interface, id);
+	skd_vec_push(spirv->base.ctx, spirv->interfaces, id);
 	skd_spirv_require_bit_storage(spirv, type, space, SKD_SPV_NO_LAYOUT);
 	return id;
 }
@@ -2567,7 +2737,7 @@ static SKDUint32 skd_spirv_words(SKDSPIRV* spirv, SKDUint32 space) {
 	const SKDUint32 parts[2] = { word, one };
 	const SKDUint32 array = skd_spirv_intern_type(spirv, SKD_SPV_OP_TYPE_ARRAY, parts, 2);
 	const SKDUint32 id = skd_spirv_variable(spirv, space, array, 0);
-	skd_vec_push(spirv->base.ctx, spirv->interface, id);
+	skd_vec_push(spirv->base.ctx, spirv->interfaces, id);
 	return id;
 }
 
@@ -2641,19 +2811,20 @@ static SKDUint32 skd_spirv_interface(SKDSPIRV* spirv, SKDUint32 space, const SKD
 		return skd_spirv_first(spirv, space, id);
 	}
 	const SKDUint32 id = skd_spirv_interface_variable(spirv, space, type);
+	if (skd_ir_bind_invariant(binding)) {
+		skd_spirv_decorate(spirv, id, SKD_SPV_INVARIANT, 0, 0);
+	}
 	if (binding.kind == SKD_IR_BIND_BUILTIN) {
 		skd_spirv_decorate_builtin(spirv, id, binding.number);
 		return id;
 	}
-	const SKDUint32 interpolation = binding.kind != SKD_IR_BIND_LOCATION
-		? 0
-		: SKD_SPIRV_INTERPOLATIONS[binding.interpolate];
 	skd_spirv_decorate(spirv, id, SKD_SPV_LOCATION, binding.number, 1);
-	if (interpolation != 0) {
-		skd_spirv_decorate(spirv, id, interpolation, 0, 0);
+	if (binding.kind == SKD_IR_BIND_LOCATION) {
+		skd_spirv_decorate_interpolation(spirv, id, SKD_SPIRV_INTERPOLATIONS[binding.interpolate]);
+		skd_spirv_decorate_interpolation(spirv, id, SKD_SPIRV_SAMPLINGS[binding.sampling]);
 	}
-	if (binding.index != 0) {
-		skd_spirv_decorate(spirv, id, SKD_SPV_INDEX, binding.index, 1);
+	if (skd_ir_bind_index(binding) != 0) {
+		skd_spirv_decorate(spirv, id, SKD_SPV_INDEX, skd_ir_bind_index(binding), 1);
 	}
 	return id;
 }
@@ -2679,7 +2850,10 @@ static void skd_spirv_vertex_block(SKDSPIRV* spirv, const SKDType* result) {
 		const SKDUint32 number = SKD_SPIRV_BUILTINS[binding.number].numbers[spirv->environment->vulkan];
 		skd_spirv_require(spirv, SKD_SPIRV_BUILTINS[binding.number].extension);
 		skd_spirv_member_decorate(spirv, members[0], at, SKD_SPV_BUILT_IN, number, 1);
-		members[at + 1] = skd_spirv_type(spirv, skd_slice_load(result->parts, i), SKD_SPV_NO_LAYOUT);
+		if (skd_ir_bind_invariant(binding)) {
+			skd_spirv_member_decorate(spirv, members[0], at, SKD_SPV_INVARIANT, 0, 0);
+		}
+		members[at + 1] = skd_spirv_type(spirv, skd_type_member(result, i), SKD_SPV_NO_LAYOUT);
 		skd_array_push(fields, i);
 	}
 	const SKDLength count = skd_array_length(fields);
@@ -2689,7 +2863,7 @@ static void skd_spirv_vertex_block(SKDSPIRV* spirv, const SKDType* result) {
 	skd_spirv_emit(spirv, SKD_SPIRV_GLOBALS, SKD_SPV_OP_TYPE_STRUCT, members, count + 1);
 	skd_spirv_decorate(spirv, members[0], SKD_SPV_BLOCK, 0, 0);
 	const SKDUint32 block = skd_spirv_variable(spirv, SKD_SPV_OUTPUT, members[0], 0);
-	skd_vec_push(spirv->base.ctx, spirv->interface, block);
+	skd_vec_push(spirv->base.ctx, spirv->interfaces, block);
 	for (SKDLength k = 0; k < count; k++) {
 		const SKDUint32 pointer = skd_spirv_pointer(spirv, SKD_SPV_OUTPUT, members[k + 1]);
 		const SKDUint32 member = skd_spirv_constant_u32(spirv, k);
@@ -2702,8 +2876,10 @@ static void skd_spirv_vertex_block(SKDSPIRV* spirv, const SKDType* result) {
 static void skd_spirv_bind(SKDSPIRV* spirv, SKDUint32 index, SKDUint32 space, SKDUint32 type) {
 	const SKDIRBinding binding = skd_slice_load(spirv->base.module->globals, index)->binding;
 	const SKDBool vulkan = spirv->environment->vulkan;
-	const SKDUint64 slot = vulkan ? skd_ir_bind_slot(spirv->counts, binding) : binding.number;
-	const SKDUint32 set = skd_ir_bind_set((SKDIRBind)binding.kind);
+	const SKDUint64 slot = vulkan
+		? skd_ir_bind_slot(spirv->counts, binding)
+		: skd_ir_bind_register(spirv->counts, binding);
+	const SKDUint32 set = skd_ir_bind_row((SKDIRBind)binding.kind)->set;
 	const SKDUint32 variable = skd_spirv_variable(spirv, space, type, 0);
 	if (slot > 0xffffffffu) {
 		skd_spirv_fail(spirv, "binding {} of descriptor set {} is past the last binding", slot,
@@ -2723,16 +2899,15 @@ static void skd_spirv_bind(SKDSPIRV* spirv, SKDUint32 index, SKDUint32 space, SK
 // Before that, and in OpenGL, they are Uniform blocks decorated BufferBlock. Storage buffers with
 // 8-bit integers use the StorageBuffer class in every version since SPV_KHR_8bit_storage is only
 // defined for it. Below 1.3 the class comes from SPV_KHR_storage_buffer_storage_class.
-static void skd_spirv_check_layout(SKDSPIRV* spirv, const SKDIRGlobal* global) {
+static void skd_spirv_check_layout(SKDSPIRV* spirv, SKDIRBind bind, const SKDType* type) {
 	const SKDGenOptions* const options = spirv->base.options;
-	const SKDType* const type = global->symbol.type;
 	const SKDLayoutRule rule = skd_gen_buffer_layout(type);
-	const SKDBool constant = global->binding.kind == SKD_IR_BIND_CONSTANT;
-	const SKDString kind = constant ? SKD_STRING("constant") : SKD_STRING("storage");
+	const SKDBool constant = bind == SKD_IR_BIND_CONSTANT;
+	const SKDString kind = skd_ir_bind_row(bind)->name;
 	const SKDBool scalar = spirv->environment->scalar || options->vk_scalar_block_layout;
 	const SKDBool standard = scalar || options->vk_uniform_buffer_standard_layout;
 	if (!spirv->environment->vulkan) {
-		skd_gen_check_gl_buffer(&spirv->base, global);
+		skd_gen_check_gl_buffer(&spirv->base, bind, type);
 	} else if (rule == SKD_LAYOUT_SCALAR && !scalar) {
 		skd_spirv_fail(spirv, "Vulkan has no scalar {} buffer for '{}' without scalarBlockLayout",
 			kind, type);
@@ -2744,7 +2919,7 @@ static void skd_spirv_check_layout(SKDSPIRV* spirv, const SKDIRGlobal* global) {
 
 static void skd_spirv_buffer(SKDSPIRV* spirv, SKDUint32 index, SKDIRValue value) {
 	const SKDIRGlobal* const global = skd_slice_load(spirv->base.module->globals, index);
-	skd_spirv_check_layout(spirv, global);
+	skd_spirv_check_layout(spirv, (SKDIRBind)global->binding.kind, global->symbol.type);
 	const SKDBool storage = global->binding.kind == SKD_IR_BIND_STORAGE;
 	const SKDSPIRVLayout layout = SKD_SPV_EXPLICIT;
 	const SKDType* const target = global->symbol.type;
@@ -2753,7 +2928,7 @@ static void skd_spirv_buffer(SKDSPIRV* spirv, SKDUint32 index, SKDIRValue value)
 	const SKDBool modern = (spirv->environment->vulkan && spirv->version >= 130) || int8;
 	const SKDUint32 space = storage && modern ? SKD_SPV_STORAGE_BUFFER : SKD_SPV_UNIFORM;
 	const SKDBool chain = spirv->values[value].chain;
-	const SKDSPIRVIndex member = { 1, 0, 0 };
+	const SKDSPIRVIndex member = { 1, 0, 0, 0 };
 	if (!spirv->variable_of[index]) {
 		const SKDUint32 block = skd_spirv_id(spirv);
 		const SKDUint32 decoration = storage && !modern ? SKD_SPV_BUFFER_BLOCK : SKD_SPV_BLOCK;
@@ -2776,8 +2951,50 @@ static void skd_spirv_buffer(SKDSPIRV* spirv, SKDUint32 index, SKDIRValue value)
 	}
 }
 
+static void skd_spirv_immediate(SKDSPIRV* spirv, SKDUint32 index, SKDIRValue value) {
+	SKDContext* const ctx = spirv->base.ctx;
+	const SKDIRGlobal* const global = skd_slice_load(spirv->base.module->globals, index);
+	const SKDBool vulkan = spirv->environment->vulkan;
+	const SKDUint32 space = vulkan ? SKD_SPV_PUSH_CONSTANT : SKD_SPV_UNIFORM;
+	const SKDSPIRVLayout layout = SKD_SPV_EXPLICIT;
+	const SKDLength count = skd_vec_length(spirv->immediates);
+	const SKDBool chain = spirv->values[value].chain;
+	if (!spirv->immediate_block) {
+		SKDVec(SKDUint32) words = skd_acquire_scratch_vec(ctx, SKDUint32, count + 1);
+		const SKDUint32 block = skd_spirv_id(spirv);
+		skd_vec_push(ctx, words, block);
+		for skd_vec_each(const SKDIRImmediate, member, spirv->immediates) {
+			skd_vec_push(ctx, words, skd_spirv_type(spirv, member->type, layout));
+		}
+		skd_spirv_emit(spirv, SKD_SPIRV_GLOBALS, SKD_SPV_OP_TYPE_STRUCT, words, count + 1);
+		skd_release_scratch_vec(ctx, words);
+		skd_spirv_decorate(spirv, block, SKD_SPV_BLOCK, 0, 0);
+		for skd_vec_enumerate(i, spirv->immediates) {
+			const SKDIRImmediate member = spirv->immediates[i];
+			const SKDUint32 offset = (SKDUint32)member.offset;
+			skd_spirv_check_layout(spirv, SKD_IR_BIND_IMMEDIATE, member.type);
+			skd_spirv_member_decorate(spirv, block, (SKDUint32)i, SKD_SPV_OFFSET, offset, 1);
+			skd_spirv_decorate_matrix(spirv, block, (SKDUint32)i, member.type);
+			skd_spirv_require_bit_storage(spirv, member.type, space, layout);
+		}
+		spirv->immediate_block = skd_spirv_variable(spirv, space, block, 0);
+		if (!vulkan) {
+			skd_spirv_decorate(spirv, spirv->immediate_block, SKD_SPV_BINDING, 0, 1);
+		}
+		skd_vec_push(ctx, spirv->globals, spirv->immediate_block);
+	}
+	const SKDLength at = skd_ir_immediate_member(spirv->immediates, global->binding.number);
+	const SKDSPIRVIndex member = { 1, (SKDUint32)at, 0, 0 };
+	skd_spirv_record_base(spirv, value, spirv->immediate_block, space, layout)->count = 1;
+	skd_vec_push(ctx, spirv->indexes, member);
+	if (chain) {
+		skd_spirv_chain(spirv, value);
+	}
+}
+
 // Images and samplers are bound like buffers but as UniformConstant variables.
 static void skd_spirv_bound(SKDSPIRV* spirv, SKDUint32 index, SKDIRValue value) {
+	const SKDUint8 compared = (spirv->samples[index] & SKD_IR_SAMPLE_COMPARED) != 0;
 	const SKDIRGlobal* const global = skd_slice_load(spirv->base.module->globals, index);
 	const SKDIRBinding binding = global->binding;
 	const SKDBool vulkan = spirv->environment->vulkan;
@@ -2799,6 +3016,9 @@ static void skd_spirv_bound(SKDSPIRV* spirv, SKDUint32 index, SKDIRValue value) 
 		return;
 	} else if (binding.kind == SKD_IR_BIND_HEAP) {
 		skd_spirv_fail(spirv, "OpenGL has no heap for '{}'", global->symbol.type);
+	} else if (binding.kind == SKD_IR_BIND_IMMEDIATE) {
+		skd_spirv_immediate(spirv, index, value);
+		return;
 	} else if (skd_ir_bind_is_buffer((SKDIRBind)binding.kind)) {
 		skd_spirv_buffer(spirv, index, value);
 		return;
@@ -2808,17 +3028,24 @@ static void skd_spirv_bound(SKDSPIRV* spirv, SKDUint32 index, SKDIRValue value) 
 		skd_spirv_require_ray_query(spirv);
 	}
 	if (!spirv->variable_of[index]) {
-		SKDType alias = *global->symbol.type;
+		SKDTypeImage alias;
+		const SKDType* type = global->symbol.type;
 		if (binding.kind == SKD_IR_BIND_TEXTURE && !vulkan) {
-			alias.as.image.kind = SKD_IMAGE_SAMPLED;
+			alias = *skd_type_as_image(type);
+			alias.image_kind = SKD_IMAGE_SAMPLED;
+			type = &alias.base;
 		}
-		const SKDUint32 opaque = skd_spirv_opaque(spirv, &alias, spirv->formats[index]);
+		const SKDIRFormat format = (SKDIRFormat)spirv->formats[index];
+		skd_gen_check_format(&spirv->base, format, SKD_IR_FORMAT_SPIRV, SKD_STRING("SPIR-V"), false,
+			SKD_STATUS_INVALID);
+		const SKDUint32 opaque = skd_spirv_opaque(spirv, type, format, compared);
 		skd_spirv_bind(spirv, index, SKD_SPV_UNIFORM_CONSTANT, opaque);
 	}
 	const SKDUint32 variable = spirv->variable_of[index];
 	SKDSPIRVValue* const record =
 		skd_spirv_record_base(spirv, value, variable, SKD_SPV_UNIFORM_CONSTANT, SKD_SPV_NO_LAYOUT);
 	record->format = spirv->formats[index];
+	record->depth = compared;
 }
 
 // Decorate images and storage buffers once every function is written, images NonReadable when not
@@ -2862,8 +3089,10 @@ static void skd_spirv_entry(SKDSPIRV* spirv) {
 	const SKDUint32 signature = skd_spirv_intern_type(spirv, SKD_SPV_OP_TYPE_FUNCTION, &type, 1);
 	const SKDUint32 words[4] = { type, id, 0, signature };
 	skd_spirv_begin(spirv, entry);
-	if (skd_slice_length(entry->outputs) > SKD_COUNTOF(spirv->outputs)) {
-		skd_spirv_fail(spirv, "the entry point has too many bindings for SPIR-V");
+	if (skd_slice_length(entry->outputs) > SKD_SPIRV_OUTPUT_LIMIT) {
+		skd_spirv_fail(spirv, "'{}' has too many outputs ({}). SPIR-V only allows a maximum of {}",
+			entry->symbol.name, (SKDUint64)skd_slice_length(entry->outputs),
+			(SKDUint64)SKD_SPIRV_OUTPUT_LIMIT);
 	}
 	skd_spirv_emit(spirv, SKD_SPIRV_HEAD, SKD_SPV_OP_FUNCTION, words, 4);
 	skd_spirv_name(spirv, id, entry->symbol.name);
@@ -2878,7 +3107,7 @@ static void skd_spirv_entry(SKDSPIRV* spirv) {
 	}
 	skd_spirv_vertex_block(spirv, result);
 	for skd_slice_enumerate(i, entry->outputs) {
-		const SKDType* const field = skd_slice_load(result->parts, i);
+		const SKDType* const field = skd_type_member(result, i);
 		const SKDIRBinding binding = skd_slice_load(entry->outputs, i);
 		if (!skd_spirv_in_block(binding)) {
 			spirv->outputs[i] = skd_spirv_interface(spirv, SKD_SPV_OUTPUT, field, binding);
@@ -2917,14 +3146,21 @@ static void skd_spirv_scan(void* udata, SKDIRInst* inst) {
 	const SKDIROpcode opcode = skd_ir_opcode(inst);
 	const SKDBool simdgroup = opcode == SKD_IR_INPUT
 	                       && skd_ir_index(inst, 0) >= SKD_IR_CONTEXT_LANEID;
+	spirv->demotes |= opcode == SKD_IR_DEMOTE;
 	if (simdgroup || skd_spirv_is_subgroup(opcode)) {
 		spirv->subgroups = true;
 	} else if (opcode == SKD_IR_TEXEL) {
 		const SKDIRValue source = skd_ir_index(inst, 0);
 		const SKDIRInst* const image = skd_ir_value_def(fn, source);
 		if (image && skd_ir_opcode(image) == SKD_IR_GLOBAL) {
-			const SKDType* const type = skd_ir_value_type(fn, source);
-			spirv->formats[skd_ir_index(image, 0)] = SKD_SPIRV_FORMATS[skd_type_texel(type).kind];
+			const SKDUint32 global = skd_ir_index(image, 0);
+			const SKDIRFormat format = (SKDIRFormat)spirv->formats[global];
+			skd_gen_check_format(&spirv->base, format, SKD_IR_FORMAT_SPIRV, SKD_STRING("SPIR-V"), true,
+				SKD_STATUS_INVALID);
+			if (format == SKD_IR_FORMAT_NONE) {
+				const SKDType* const type = skd_ir_value_type(fn, source);
+				spirv->formats[global] = (SKDUint8)skd_ir_format_atomic(skd_type_texel(type).kind);
+			}
 		}
 	}
 }
@@ -2949,6 +3185,10 @@ static void skd_spirv_resolve_environment(SKDSPIRV* spirv) {
 	const SKDUint32 version = options->version;
 	spirv->version = version != 0 ? version : spirv->environment->version;
 	spirv->counts = skd_ir_bind_counts(spirv->base.module);
+	if (spirv->environment->vulkan) {
+		spirv->counts.immediates = 0;
+	}
+	skd_ir_immediates(spirv->base.module, spirv->base.ctx, &spirv->immediates);
 	skd_gen_walk(&spirv->base, spirv->samples, SKD_NULLPTR, skd_spirv_scan, spirv);
 	if (!spirv->environment->vulkan) {
 		skd_gen_check_gl_texels(&spirv->base, spirv->samples, SKD_STATUS_INVALID);
@@ -2968,6 +3208,9 @@ static void skd_spirv_resolve_environment(SKDSPIRV* spirv) {
 	if (!supported) {
 		skd_spirv_fail(spirv, "that environment does not support this SPIR-V version");
 	}
+	const SKDBool fragment = spirv->base.entry->stage == SKD_IR_STAGE_FRAGMENT;
+	spirv->io_first = spirv->bound + (fragment ? SKD_SPIRV_INTERFACES : 0);
+	spirv->bound += 2 * SKD_SPIRV_INTERFACES;
 }
 
 static void skd_spirv_declare_float_controls(SKDSPIRV* spirv) {
@@ -3001,13 +3244,13 @@ static void skd_spirv_write(SKDSPIRV* spirv, SKDStream* stream) {
 	}
 	// List the inputs and outputs of the entry point, and from SPIR-V 1.4 every global variable it
 	// uses.
-	const SKDLength n_interface = skd_vec_length(spirv->interface);
+	const SKDLength n_interface = skd_vec_length(spirv->interfaces);
 	const SKDLength n_globals = spirv->version >= 140 ? skd_vec_length(spirv->globals) : 0;
 	const SKDLength n = n_interface + n_globals;
-	skd_vec_resize(spirv->base.ctx, spirv->interface, n);
-	skd_memory_copy(spirv->interface + n_interface, spirv->globals, sizeof(SKDUint32) * n_globals);
+	skd_vec_resize(spirv->base.ctx, spirv->interfaces, n);
+	skd_memory_copy(spirv->interfaces + n_interface, spirv->globals, sizeof(SKDUint32) * n_globals);
 	const SKDString name = entry->symbol.name;
-	const SKDUint32* const tail = spirv->interface;
+	const SKDUint32* const tail = spirv->interfaces;
 	skd_spirv_emit_string(spirv, SKD_SPIRV_ENTRIES, SKD_SPV_OP_ENTRY_POINT, head, 2, name, tail, n);
 	const SKDUint32 header[5] = {
 		0x07230203u, (spirv->version / 100) << 16 | (spirv->version / 10 % 10) << 8, 0, spirv->bound, 0
@@ -3020,44 +3263,14 @@ static void skd_spirv_write(SKDSPIRV* spirv, SKDStream* stream) {
 }
 
 #define SKD_SPIRV_SCRATCH(o, V, H, M, S) \
-	H(o, key_ids) H(o, global_of) M(o, structs, 64) V(o, key_words, SKDUint32, 1024) \
+	H(o, key_ids) H(o, global_of) S(o, nulls, 32) M(o, structs, 64) V(o, key_words, SKDUint32, 1024) \
 	V(o, keys, SKDSPIRVKey, 256) V(o, values, SKDSPIRVValue, 256) V(o, indexes, SKDSPIRVIndex, 64) \
-	V(o, functions, SKDUint32, 16) V(o, callees, SKDUint32, 16) V(o, interface, SKDUint32, 16) \
+	V(o, functions, SKDUint32, 16) V(o, callees, SKDUint32, 16) V(o, interfaces, SKDUint32, 16) \
 	V(o, globals, SKDUint32, 16) V(o, selections, SKDSPIRVSelection, 16) \
 	V(o, loops, SKDSPIRVLoop, 8) V(o, labels, SKDUint32, 32) V(o, variable_of, SKDUint32, 16) \
 	V(o, queries, SKDIRQuery, 64) V(o, query_slots, SKDUint32, 4) \
 	V(o, blocks, SKDUint32, 16) V(o, access, SKDUint8, 16) V(o, samples, SKDUint8, 16) \
-	V(o, formats, SKDUint8, 16)
-
-static void skd_spirv_find_demotes(SKDSPIRV* spirv) {
-	SKDContext* const ctx = spirv->base.ctx;
-	const SKDIRFunctions functions = spirv->base.module->functions;
-	SKDVec(SKDUint32) pending = skd_acquire_scratch_vec(ctx, SKDUint32, 16);
-	SKDBitset reached = skd_acquire_scratch_bitset(ctx, skd_slice_length(functions));
-	const SKDIRFunction* fn = spirv->base.entry;
-	for (;;) {
-		for skd_slice_each(SKDIRBlock* const, block, fn->blocks) {
-			for skd_slice_each(const SKDIRSlot, slot, (*block)->insts) {
-				const SKDIROpcode opcode = skd_ir_opcode(slot->inst);
-				spirv->demotes |= opcode == SKD_IR_DEMOTE;
-				if (opcode != SKD_IR_CALL) {
-					continue;
-				}
-				const SKDUint32 callee = skd_ir_index(slot->inst, 0);
-				if (!skd_bitset_test(&reached, callee)) {
-					skd_bitset_mark(&reached, callee);
-					skd_vec_push(ctx, pending, callee);
-				}
-			}
-		}
-		if (skd_vec_length(pending) == 0) {
-			break;
-		}
-		fn = skd_slice_load(functions, skd_vec_pop(pending));
-	}
-	skd_release_scratch_bitset(ctx, &reached);
-	skd_release_scratch_vec(ctx, pending);
-}
+	V(o, formats, SKDUint8, 16) V(o, immediates, SKDIRImmediate, 8) V(o, constants, SKDBool, 256)
 
 static void skd_spirv_init(SKDSPIRV* spirv) {
 	SKDGenerator* const base = &spirv->base;
@@ -3075,9 +3288,14 @@ static void skd_spirv_init(SKDSPIRV* spirv) {
 	skd_vec_resize(ctx, spirv->access, n_globals);
 	skd_vec_resize(ctx, spirv->samples, n_globals);
 	skd_vec_resize(ctx, spirv->formats, n_globals);
+	for skd_slice_enumerate(i, base->module->globals) {
+		const SKDIRGlobal* const global = skd_slice_load(base->module->globals, i);
+		if (global->storage == SKD_IR_STORAGE_BOUND && global->binding.kind == SKD_IR_BIND_IMAGE) {
+			spirv->formats[i] = (SKDUint8)skd_ir_bind_format(global->binding);
+		}
+	}
 	skd_vec_resize(ctx, spirv->functions, skd_slice_length(base->module->functions));
 	skd_generator_find_entry(base, SKD_STRING("SPIR-V"), SKD_STATUS_INVALID);
-	skd_spirv_find_demotes(spirv);
 }
 
 static void skd_spirv_fini(SKDSPIRV* spirv) {
@@ -3091,7 +3309,8 @@ static void skd_spirv_fini(SKDSPIRV* spirv) {
 
 #undef SKD_SPIRV_SCRATCH
 
-static void skd_spirv_execute(void* udata) {
+static void skd_spirv_execute(SKDStack* stack, void* udata) {
+	(void)stack;
 	SKDSPIRV* const spirv = (SKDSPIRV*)udata;
 	skd_spirv_init(spirv);
 	skd_spirv_resolve_environment(spirv);

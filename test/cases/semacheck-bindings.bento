@@ -102,3 +102,38 @@ fn heaps(cs: Heaps) {
 	cs.filters.linear = cs.filters.nearest; // error: cannot assign to a heap
 	cs.images.canvas[0, 0] = f32x4 { 1, 0, 0, 1 };
 }
+
+struct PlainInvariant {
+	[[invariant]] x: f32, // error: 'invariant' is only allowed on outputs of a '.Vertex' entry point
+}
+
+struct InvariantVertIn {
+	[[attribute(0), invariant]] p: f32x4, // error: 'invariant' is only allowed on outputs of a '.Vertex' entry point
+}
+
+struct InvariantVertOut {
+	[[position, invariant]]    p:  f32x4,
+	[[location(0), invariant]] uv: f32x2,
+}
+
+struct InvariantBadArg {
+	[[location(0), invariant(1)]] bad: f32, // error: 'invariant' is not a parameterized attribute
+}
+
+struct InvariantFragIn {
+	[[location(0), invariant]] uv: f32x2, // error: 'invariant' is only allowed on outputs of a '.Vertex' entry point
+}
+
+struct InvariantFragOut {
+	[[color(0), invariant]] c: f32x4, // error: 'invariant' is only allowed on outputs of a '.Vertex' entry point
+}
+
+[[stage(.Vertex)]]
+fn inv_vert(v: InvariantVertIn) -> InvariantVertOut {
+	return { v.p, v.p.xy };
+}
+
+[[stage(.Fragment)]]
+fn inv_frag(f: InvariantFragIn) -> InvariantFragOut {
+	return { f32x4 { f.uv, 0, 1 } };
+}

@@ -50,7 +50,9 @@ fn keyed(cs: Data) with (t: std::Dispatch) {
 	table[7] = wide[0] + wide[150] + wide[199];
 	table[8] = total as f32;
 	table[9] = sum as f32;
-	table[10] = ((-2..=1)[0] + (0..<3)[2]) as f32;
+	let span = [array; ?]i32 { ...-2..=1 };
+	let pos = [array; ?]i32 { ...0..<3 };
+	table[10] = (span[0] + pos[2]) as f32;
 	let steps = [array; ?]u32 { ...1..=4, 8, 16 };
 	table[11] = (steps[(i + 4) % 6] + steps[5]) as f32;
 	cs.values[i] = table[i];

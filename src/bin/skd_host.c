@@ -23,6 +23,7 @@
 #endif
 
 #include "skd_host.h"
+#include "skd_const.h"
 #include "skd_ir_image.h"
 #include "skd_ir_verify.h"
 
@@ -98,11 +99,17 @@ static SKDStatus host_stdin_read(SKDStream* stream, SKDOffset offset, void* data
 	return *transferred == length || !ferror(stdin) ? SKD_STATUS_OK : SKD_STATUS_IO;
 }
 
+// Stdout can't go back, so a write anywhere but at the end of what was written fails.
+static SKDOffset host_stdout_end = 0;
+
 static SKDStatus host_stdout_write(SKDStream* stream, SKDOffset offset, const void* data,
                                    SKDUint64 length)
 {
 	(void)stream;
-	(void)offset;
+	if (offset != host_stdout_end) {
+		return SKD_STATUS_IO;
+	}
+	host_stdout_end += length;
 	return fwrite(data, 1, (size_t)length, stdout) == length ? SKD_STATUS_OK : SKD_STATUS_IO;
 }
 
@@ -138,8 +145,21 @@ SKDStream* host_stderr(void) {
 	return &host_err;
 }
 
+SKDStatus host_discard(SKDStream* stream, SKDOffset offset, const void* data, SKDUint64 length) {
+	(void)stream, (void)offset, (void)data, (void)length;
+	return SKD_STATUS_OK;
+}
+
 SKDBool host_flush(void) {
 	return fflush(stdout) == 0;
+}
+
+void host_print_option(SKDString name) {
+	SKDStream* const err = host_stderr();
+	for (SKDLength n = skd_string_length(name), i = 0; i < n; i++) {
+		const SKDUint8 c = skd_string_at(name, i);
+		skd_stream_print_char(err, c == '_' ? '-' : c);
+	}
 }
 
 int host_print_usage(SKDString text) {
@@ -147,8 +167,49 @@ int host_print_usage(SKDString text) {
 	return 2;
 }
 
+int host_cli_usage(const HostCLI* cli) {
+	SKDStream* const err = host_stderr();
+	skd_fmt(err, "usage: {}", cli->program);
+	if (cli->n_options != 0) {
+		skd_stream_print(err, SKD_STRING(" [options]"));
+	}
+	if (skd_string_length(cli->position) != 0) {
+		skd_fmt(err, " {}", cli->position);
+	}
+	skd_stream_print_char(err, '\n');
+	for (SKDLength i = 0; i < cli->n_options; i++) {
+		const HostOption* const opt = &cli->options[i];
+		skd_stream_print(err, SKD_STRING("  "));
+		host_print_option(opt->name);
+		if (skd_string_length(opt->meta) != 0) {
+			const SKDString sep = skd_string_begins(opt->name, SKD_STRING("--"))
+				? SKD_STRING("=")
+				: SKD_STRING(" ");
+			skd_fmt(err, "{}{}", sep, opt->meta);
+		}
+		skd_stream_print_char(err, '\n');
+	}
+	return 2;
+}
+
 SKDString host_string(const char* text) {
 	return skd_string_make((SKDUint8*)text, strlen(text));
+}
+
+// Copy text with pad zeros after it and each slash as '/', or return an empty string when out of
+// memory.
+static SKDString host_copy(SKDString text, SKDLength pad, char slash, const SKDAllocator* heap) {
+	const SKDLength size = skd_string_length(text) + pad;
+	SKDUint8* const data = (SKDUint8*)skd_alloc(SKD_NULLPTR, heap, size, 1, true);
+	for (SKDLength i = 0; data && i < skd_string_length(text); i++) {
+		data[i] = skd_slice_load(text, i) == slash ? '/' : skd_slice_load(text, i);
+	}
+	return skd_string_make(data, data ? size : 0);
+}
+
+void host_free_string(SKDString string) {
+	const SKDAllocator heap = host_heap();
+	skd_free(&heap, skd_slice_data(string), skd_string_length(string), 1);
 }
 
 SKDBool host_is_stdio(SKDString path) {
@@ -160,18 +221,23 @@ SKDString host_display_name(SKDString path) {
 	return host_is_stdio(path) ? SKD_STRING("<stdin>") : path;
 }
 
-SKDBool host_parse_profile(Host* host, SKDString arg) {
-	if (!skd_string_begins(arg, SKD_STRING("--profile=")) || skd_string_length(arg) == 10) {
+SKDBool host_option_profile(SKDString name, SKDString value, void* target) {
+	Host* const host = (Host*)target;
+	if (skd_string_length(value) == 0) {
+		skd_fmt(host_stderr(), "{}: empty value\n", name);
 		return false;
 	}
-	host->profile = skd_string_drop(arg, 10);
+	host->profile = value;
 	host->system.clock = &host->clock;
 	return true;
 }
 
 SKDBool host_parse_math(SKDString list, SKDUint32* flags) {
 	*flags = 0;
-	while (skd_string_length(list) != 0) {
+	if (skd_string_length(list) == 0) {
+		return true;
+	}
+	for (;;) {
 		const SKDLength length = skd_string_index(list, ',');
 		const SKDString name = skd_string_slice(list, 0, length);
 		SKDUint32 i = 0;
@@ -179,33 +245,177 @@ SKDBool host_parse_math(SKDString list, SKDUint32* flags) {
 			i++;
 		}
 		if (i == SKD_IR_FAST_COUNT && !skd_string_equal(name, SKD_STRING("all"))) {
+			SKDStream* const err = host_stderr();
+			skd_fmt(err, "--math-flags: unknown flag '{}' (", name);
+			for (SKDUint32 bit = 0; bit < SKD_IR_FAST_COUNT; bit++) {
+				skd_fmt(err, "{}, ", skd_ir_fast_name((SKDIRFastBit)bit));
+			}
+			skd_stream_print(err, SKD_STRING("all)\n"));
 			return false;
 		}
 		*flags |= i == SKD_IR_FAST_COUNT ? (1u << i) - 1 : 1u << i;
+		if (length == skd_string_length(list)) {
+			return true;
+		}
 		list = skd_string_drop(list, length + 1);
+	}
+}
+
+static SKDBool host_option_equal(SKDString arg, SKDString name) {
+	const SKDLength n = skd_string_length(name);
+	if (skd_string_length(arg) != n) {
+		return false;
+	}
+	for (SKDLength i = 0; i < n; i++) {
+		const SKDUint8 c = skd_string_at(name, i);
+		const SKDUint8 spelled = c == '_' ? '-' : c;
+		if (skd_string_at(arg, i) != spelled) {
+			return false;
+		}
 	}
 	return true;
 }
 
-SKDBool host_parse_arguments(Host* host, int argc, char** argv, SKDString* path, SKDString* output)
-{
-	*path = skd_string_make(SKD_NULLPTR, 0);
-	*output = *path;
-	for (int i = 1; i < argc; i++) {
-		const SKDString arg = host_string(argv[i]);
-		if (skd_string_equal(arg, SKD_STRING("-o")) && i + 1 < argc && !skd_slice_data(*output)) {
-			*output = host_string(argv[++i]);
-		} else if (host_parse_profile(host, arg)) {
-			continue;
-		} else if ((skd_string_at(arg, 0) == '-' && skd_string_length(arg) > 1)
-		        || skd_slice_data(*path))
-		{
-			return false;
-		} else {
-			*path = arg;
+static const HostOption* host_option_find(const HostCLI* cli, SKDString flag, SKDLength* index) {
+	for (SKDLength i = 0; i < cli->n_options; i++) {
+		if (host_option_equal(flag, cli->options[i].name)) {
+			*index = i;
+			return &cli->options[i];
 		}
 	}
-	return skd_slice_data(*path);
+	return SKD_NULLPTR;
+}
+
+static SKDBool host_option_apply(const HostOption* opt, SKDString flag, SKDString value) {
+	SKDStream* const err = host_stderr();
+	SKDUint64 n = 0;
+	switch (opt->kind) {
+	case HOST_OPT_BOOL:
+		*(SKDBool*)opt->target = true;
+		break;
+	case HOST_OPT_STRING:
+		if (skd_string_length(value) == 0) {
+			skd_fmt(err, "{}: empty value\n", flag);
+			return false;
+		}
+		*(SKDString*)opt->target = value;
+		break;
+	case HOST_OPT_CHOICE: {
+		SKDLength i = 0;
+		while (i < opt->n_choices && !skd_string_fold_equal(opt->choices[i].name, value)) {
+			i++;
+		}
+		if (i == opt->n_choices) {
+			skd_fmt(err, "{}: unknown value '{}' (", flag, value);
+			for (SKDLength j = 0; j < opt->n_choices; j++) {
+				skd_fmt(err, "{}{}", j != 0 ? SKD_STRING(", ") : SKD_STRING(""), opt->choices[j].name);
+			}
+			skd_stream_print(err, SKD_STRING(")\n"));
+			return false;
+		}
+		*(SKDUint32*)opt->target = opt->choices[i].value;
+		break;
+	}
+	case HOST_OPT_MATH:
+		if (!host_parse_math(value, (SKDUint32*)opt->target)) {
+			return false;
+		}
+		break;
+	case HOST_OPT_U64:
+		if (!skd_const_parse_integer(value, SKD_CONST_RADIX_ANY, &n)
+		 || n < opt->min || n > opt->max)
+		{
+			skd_fmt(err, "{}: invalid value '{}'\n", flag, value);
+			return false;
+		}
+		*(SKDUint64*)opt->target = n;
+		break;
+	case HOST_OPT_CUSTOM:
+		if (!opt->parse(flag, value, opt->target)) {
+			return false;
+		}
+		break;
+	}
+	if (opt->seen) {
+		*opt->seen = true;
+	}
+	return true;
+}
+
+SKDBool host_parse_options(const HostCLI* cli, int argc, char** argv) {
+	SKD_ASSERT(cli->n_options <= 128);
+	SKDStream* const err = host_stderr();
+	SKDUint64 seen[2] = { 0, 0 };
+	if (argc == 1 && cli->min_paths != 0) {
+		host_cli_usage(cli);
+		return false;
+	}
+	for (int i = 1; i < argc; i++) {
+		const SKDString arg = host_string(argv[i]);
+		SKDLength index = 0;
+		if (skd_string_equal(arg, SKD_STRING("-h")) || skd_string_equal(arg, SKD_STRING("--help"))) {
+			host_cli_usage(cli);
+			return false;
+		} else if (skd_string_begins(arg, SKD_STRING("--"))) {
+			const SKDLength eq = skd_string_index(arg, '=');
+			const SKDBool has_eq = eq < skd_string_length(arg);
+			const SKDString flag = skd_string_slice(arg, 0, eq);
+			const SKDString value = has_eq
+				? skd_string_drop(arg, eq + 1)
+				: skd_string_make(SKD_NULLPTR, 0);
+			const HostOption* const opt = host_option_find(cli, flag, &index);
+			if (!opt) {
+				skd_fmt(err, "{}: unknown option\n", flag);
+				return false;
+			} else if (opt->kind == HOST_OPT_BOOL && has_eq) {
+				skd_fmt(err, "{}: does not take a value\n", flag);
+				return false;
+			} else if (opt->kind != HOST_OPT_BOOL && !has_eq) {
+				skd_fmt(err, "{}: missing value\n", flag);
+				return false;
+			} else if (opt->unique && (seen[index >> 6] >> (index & 63) & 1)) {
+				skd_fmt(err, "{}: given more than once\n", flag);
+				return false;
+			} else if (!host_option_apply(opt, flag, value)) {
+				return false;
+			}
+			seen[index >> 6] |= (SKDUint64)1 << (index & 63);
+		} else if (skd_string_at(arg, 0) == '-' && skd_string_length(arg) > 1) {
+			const HostOption* const opt = host_option_find(cli, arg, &index);
+			SKDString value = skd_string_make(SKD_NULLPTR, 0);
+			if (!opt) {
+				skd_fmt(err, "{}: unknown option\n", arg);
+				return false;
+			} else if (opt->kind != HOST_OPT_BOOL) {
+				if (i + 1 == argc) {
+					skd_fmt(err, "{}: missing value\n", arg);
+					return false;
+				}
+				value = host_string(argv[++i]);
+			}
+			if (opt->unique && (seen[index >> 6] >> (index & 63) & 1)) {
+				skd_fmt(err, "{}: given more than once\n", arg);
+				return false;
+			} else if (!host_option_apply(opt, arg, value)) {
+				return false;
+			}
+			seen[index >> 6] |= (SKDUint64)1 << (index & 63);
+		} else if (cli->max_paths == 0) {
+			skd_fmt(err, "{}: unexpected argument\n", arg);
+			return false;
+		} else if (*cli->n_paths == cli->max_paths) {
+			skd_fmt(err, "{}: too many input files\n", arg);
+			return false;
+		} else {
+			cli->paths[(*cli->n_paths)++] = arg;
+		}
+	}
+	const SKDLength count = cli->n_paths ? *cli->n_paths : 0;
+	if (count < cli->min_paths) {
+		skd_stream_print(err, SKD_STRING("missing input file\n"));
+		return false;
+	}
+	return true;
 }
 
 // dir/file.sbc -> dir/file.sll for an input ending in 'from'. Otherwise 'to' is appended to the
@@ -218,19 +428,12 @@ SKDBool host_alloc_output_name(SKDString input, SKDString from, SKDString to, SK
 		? skd_string_length(from)
 		: 0;
 	const SKDLength keep = skd_string_length(stem) - cut;
-	const SKDLength length = keep + skd_string_length(to);
-	SKDUint8* const data = (SKDUint8*)skd_alloc(SKD_NULLPTR, &heap, length, 1, false);
-	*name = skd_string_make(data, data ? length : 0);
+	*name = host_copy(skd_string_slice(stem, 0, keep), skd_string_length(to), '/', &heap);
+	SKDUint8* const data = (SKDUint8*)skd_slice_data(*name);
 	if (data) {
-		skd_memory_copy(data, skd_slice_data(stem), keep);
 		skd_memory_copy(data + keep, skd_slice_data(to), skd_string_length(to));
 	}
 	return data;
-}
-
-void host_free_output_name(SKDString name) {
-	const SKDAllocator heap = host_heap();
-	skd_free(&heap, skd_slice_data(name), skd_string_length(name), 1);
 }
 
 SKDBool host_alloc_program_directory(SKDString* directory) {
@@ -255,21 +458,10 @@ SKDBool host_alloc_program_directory(SKDString* directory) {
 	while (n && skd_slice_load(found, n - 1) != slash) {
 		n--;
 	}
-	*directory = skd_string_make(SKD_NULLPTR, 0);
-	if (n < 2) {
-		return false;
-	}
-	SKDUint8* const data = (SKDUint8*)skd_alloc(SKD_NULLPTR, &heap, n - 1, 1, false);
-	for (SKDLength i = 0; data && i < n - 1; i++) {
-		data[i] = skd_slice_load(found, i) == slash ? '/' : skd_slice_load(found, i);
-	}
-	*directory = skd_string_make(data, data ? n - 1 : 0);
-	return data;
-}
-
-void host_free_program_directory(SKDString directory) {
-	const SKDAllocator heap = host_heap();
-	skd_free(&heap, skd_slice_data(directory), skd_string_length(directory), 1);
+	*directory = n < 2
+		? skd_string_make(SKD_NULLPTR, 0)
+		: host_copy(skd_string_slice(found, 0, n - 1), 0, slash, &heap);
+	return skd_slice_data(*directory);
 }
 
 typedef struct HostFile HostFile;
@@ -281,17 +473,21 @@ struct HostFile {
 
 static SKDStatus host_file_open(void* udata, SKDString path, SKDFileMode mode, SKDFile** file) {
 	const SKDAllocator heap = host_heap();
-	char* const name = (char*)skd_alloc(SKD_NULLPTR, &heap, skd_string_length(path) + 1, 1, true);
-	HostFile* const opened = name ? SKD_ALLOC(SKD_NULLPTR, &heap, HostFile, true) : SKD_NULLPTR;
+	const SKDString name = host_copy(path, 1, '/', &heap);
+	const char* const text = (const char*)skd_slice_data(name);
+	HostFile* const opened = text ? SKD_ALLOC(SKD_NULLPTR, &heap, HostFile, true) : SKD_NULLPTR;
 	(void)udata;
 	*file = SKD_NULLPTR;
 	if (!opened) {
-		skd_free(&heap, name, skd_string_length(path) + 1, 1);
+		host_free_string(name);
 		return SKD_STATUS_OOM;
+	} else if (host_is_stdio(path)) {
+		host_prepare_stdio();
+		opened->handle = mode == SKD_FILE_MODE_READ ? stdin : stdout;
+	} else {
+		opened->handle = fopen(text, mode == SKD_FILE_MODE_READ ? "rb" : "wb");
 	}
-	skd_memory_copy(name, skd_slice_data(path), skd_string_length(path));
-	opened->handle = fopen(name, mode == SKD_FILE_MODE_READ ? "rb" : "wb");
-	skd_free(&heap, name, skd_string_length(path) + 1, 1);
+	host_free_string(name);
 	if (!opened->handle) {
 		skd_free(&heap, opened, sizeof *opened, SKD_ALIGNOF(HostFile));
 		return SKD_STATUS_NOT_FOUND;
@@ -300,12 +496,15 @@ static SKDStatus host_file_open(void* udata, SKDString path, SKDFileMode mode, S
 	return SKD_STATUS_OK;
 }
 
-static void host_file_close(void* udata, SKDFile* file) {
+static SKDStatus host_file_close(void* udata, SKDFile* file) {
 	const SKDAllocator heap = host_heap();
 	HostFile* const closed = (HostFile*)file;
+	FILE* const handle = closed->handle;
 	(void)udata;
-	fclose(closed->handle);
+	const SKDBool standard = handle == stdin || handle == stdout;
+	const SKDBool flushed = (standard ? fflush(stdout) : fclose(handle)) == 0;
 	skd_free(&heap, closed, sizeof *closed, SKD_ALIGNOF(HostFile));
+	return flushed ? SKD_STATUS_OK : SKD_STATUS_IO;
 }
 
 static SKDBool host_file_query(void* udata, SKDFile* file, SKDUint64* length) {
@@ -362,53 +561,48 @@ static SKDStatus host_file_abspath(void* udata, SKDString path, const SKDAllocat
                                    SKDString* result)
 {
 	const SKDAllocator heap = host_heap();
-	char* const name = (char*)skd_alloc(SKD_NULLPTR, &heap, skd_string_length(path) + 1, 1, true);
+	const SKDString name = host_copy(path, 1, '/', &heap);
+	const char* const text = (const char*)skd_slice_data(name);
 	(void)udata;
 	*result = skd_string_make(SKD_NULLPTR, 0);
-	if (!name) {
+	if (!text) {
 		return SKD_STATUS_OOM;
 	}
-	skd_memory_copy(name, skd_slice_data(path), skd_string_length(path));
 #if defined(_WIN32)
-	char* const full = _fullpath(SKD_NULLPTR, name, 0);
+	char* const full = _fullpath(SKD_NULLPTR, text, 0);
 	const char slash = '\\';
 #else
-	char* const full = realpath(name, SKD_NULLPTR);
+	char* const full = realpath(text, SKD_NULLPTR);
 	const char slash = '/';
 #endif
-	skd_free(&heap, name, skd_string_length(path) + 1, 1);
+	host_free_string(name);
 	if (!full) {
 		return errno == ENOMEM
 			? SKD_STATUS_OOM
 			: (errno == ENOENT || errno == ENOTDIR ? SKD_STATUS_NOT_FOUND : SKD_STATUS_IO);
 	}
-	const SKDString found = host_string(full);
-	const SKDLength n = skd_string_length(found);
-	SKDUint8* const data = (SKDUint8*)skd_alloc(SKD_NULLPTR, allocator, n, 1, false);
-	for (SKDLength i = 0; data && i < n; i++) {
-		data[i] = skd_slice_load(found, i) == slash ? '/' : skd_slice_load(found, i);
-	}
+	*result = host_copy(host_string(full), 0, slash, allocator);
 	free(full);
-	*result = skd_string_make(data, data ? n : 0);
-	return data ? SKD_STATUS_OK : SKD_STATUS_OOM;
+	return skd_slice_data(*result) ? SKD_STATUS_OK : SKD_STATUS_OOM;
 }
 
-// Diagnostics are printed as "file:line:column: kind: message". Unknown parts are left out. Without
-// a file, the diagnostic is attributed to the file at hand.
+void host_print_diagnostic(SKDStream* out, SKDString file, const SKDDiagnostic* diagnostic) {
+	if (skd_string_length(file) != 0) {
+		skd_fmt(out, "{}:", file);
+	}
+	if (diagnostic->line != 0) {
+		skd_fmt(out, "{}:{}:", diagnostic->line, diagnostic->column);
+	}
+	if (skd_string_length(file) != 0 || diagnostic->line != 0) {
+		skd_stream_print_char(out, ' ');
+	}
+	skd_fmt(out, "{}: {}\n", skd_diagnostic_kind_name(diagnostic->kind), diagnostic->message);
+}
+
 void host_display(void* udata, const SKDDiagnostic* diagnostic) {
 	const Host* const host = (const Host*)udata;
 	const SKDString file = skd_string_length(diagnostic->file) != 0 ? diagnostic->file : host->file;
-	SKDStream* const err = host_stderr();
-	if (skd_string_length(file) != 0) {
-		skd_fmt(err, "{}:", file);
-	}
-	if (diagnostic->line != 0) {
-		skd_fmt(err, "{}:{}:", diagnostic->line, diagnostic->column);
-	}
-	if (skd_string_length(file) != 0 || diagnostic->line != 0) {
-		skd_stream_print_char(err, ' ');
-	}
-	skd_fmt(err, "{}: {}\n", skd_diagnostic_kind_name(diagnostic->kind), diagnostic->message);
+	host_print_diagnostic(host_stderr(), file, diagnostic);
 }
 
 static SKDUint64 host_now(void* udata) {
@@ -467,12 +661,26 @@ void host_init(Host* host) {
 }
 
 void host_fini(Host* host) {
-	HostOutput out;
-	if (skd_slice_data(host->profile) && host_open(host, host->profile, &out) == SKD_STATUS_OK) {
-		skd_profile_write(&host->context, out.stream);
-		host_close(host, host->profile, &out);
-	}
 	skd_context_fini(&host->context);
+}
+
+static SKDStatus host_write_profile(Host* host) {
+	SKDFileStream out;
+	if (!skd_slice_data(host->profile)) {
+		return SKD_STATUS_OK;
+	}
+	const SKDStatus status = host_open(host, host->profile, &out);
+	if (status != SKD_STATUS_OK) {
+		return status;
+	}
+	skd_profile_write(&host->context, &out.stream);
+	return host_close(host, host->profile, &out);
+}
+
+int host_exit(Host* host, SKDStatus status) {
+	const SKDStatus profiled = host_write_profile(host);
+	host_fini(host);
+	return status == SKD_STATUS_OK && profiled == SKD_STATUS_OK ? 0 : 1;
 }
 
 static SKDStatus host_print_failure(SKDString path, SKDStatus status) {
@@ -486,93 +694,70 @@ SKDStatus host_report(Host* host, SKDString path, SKDStatus status) {
 		: status;
 }
 
-// Whole contents of a file or of stdin, allocated from heap aligned to 16.
-SKDStatus host_load(const SKDSystem* system, SKDString path, const SKDAllocator* heap,
-                    SKDString* bytes)
-{
-	if (!host_is_stdio(path)) {
-		return skd_file_load(SKD_NULLPTR, system->filesystem, path, heap, bytes);
-	}
-	// Whole contents of stdin, read until a read comes back empty. The buffer doubles each time it
-	// fills and is shrunk to the length read, the size the caller frees it with.
-	SKDStream* const in = host_stdin();
-	SKDLength capacity = 4096;
-	SKDLength length = 0;
-	SKDUint64 got = 0;
-	SKDUint8* data = (SKDUint8*)skd_alloc(SKD_NULLPTR, heap, capacity, 16, false);
-	SKDUint8* grown = SKD_NULLPTR;
-	*bytes = skd_string_make(SKD_NULLPTR, 0);
-	if (!data) {
-		return SKD_STATUS_OOM;
-	}
-	while ((got = skd_stream_read(in, data + length, capacity - length)) != 0) {
-		length += (SKDLength)got;
-		if (length == capacity) {
-			if (!(grown = (SKDUint8*)skd_realloc(SKD_NULLPTR, heap, data, capacity, capacity * 2, 16))) {
-				skd_free(heap, data, capacity, 16);
-				return SKD_STATUS_OOM;
-			}
-			data = grown;
-			capacity *= 2;
-		}
-	}
-	const SKDStatus status = skd_stream_status(in);
-	if (status != SKD_STATUS_OK || length == 0) {
-		skd_free(heap, data, capacity, 16);
-		return status;
-	} else if (!(grown = (SKDUint8*)skd_realloc(SKD_NULLPTR, heap, data, capacity, length, 16))) {
-		skd_free(heap, data, capacity, 16);
-		return SKD_STATUS_OOM;
-	}
-	*bytes = skd_string_make(grown, length);
-	return SKD_STATUS_OK;
-}
-
-SKDStatus host_open(Host* host, SKDString path, HostOutput* output) {
-	output->handle = SKD_NULLPTR;
-	if (host_is_stdio(path)) {
-		output->stream = host_stdout();
-		return SKD_STATUS_OK;
-	}
-	const SKDStatus status = skd_file_open(&host->filesystem, path, SKD_FILE_MODE_WRITE,
-		&output->handle);
+SKDStatus host_open(Host* host, SKDString path, SKDFileStream* output) {
+	SKDFile* file = SKD_NULLPTR;
+	const SKDStatus status = skd_file_open(&host->filesystem, path, SKD_FILE_MODE_WRITE, &file);
 	if (status != SKD_STATUS_OK) {
 		return host_report(host, path, status);
 	}
-	output->stream = skd_file_stream_init(&output->file, &host->filesystem, output->handle);
+	skd_file_stream_init(output, &host->filesystem, file);
 	return SKD_STATUS_OK;
 }
 
-SKDStatus host_close(const Host* host, SKDString path, HostOutput* output) {
-	SKDStatus status = skd_stream_status(output->stream);
-	if (output->handle) {
-		skd_file_close(&host->filesystem, output->handle);
-	} else if (!host_flush() && status == SKD_STATUS_OK) {
-		status = SKD_STATUS_IO;
-	}
+SKDStatus host_close(const Host* host, SKDString path, SKDFileStream* output) {
+	const SKDStatus written = skd_stream_status(&output->stream);
+	const SKDStatus closed = skd_file_close(&host->filesystem, output->file);
+	const SKDStatus status = written == SKD_STATUS_OK ? closed : written;
 	return status == SKD_STATUS_OK ? status : host_print_failure(host_display_name(path), status);
 }
 
 SKDStatus bytecode_write(Host* host, const SKDIRModule* module, SKDString path) {
-	HostOutput output;
+	SKDFileStream output;
+#if defined(BENTO_DEBUG)
+	if (skd_ir_verify(module, &host->context) != SKD_STATUS_OK) {
+		SKDDiagnostic note = skd_diagnostic_bare(SKD_STATUS_INVALID);
+		note.kind = SKD_DIAGNOSTIC_NOTE;
+		skd_report(&host->context, note, "internal error: module failed verification");
+		return SKD_STATUS_INVALID;
+	}
+#endif
 	const SKDStatus opened = host_open(host, path, &output);
 	if (opened != SKD_STATUS_OK) {
 		return opened;
 	}
-	const SKDStatus status = skd_ir_image_write(module, output.stream, &host->context);
+	const SKDStatus status = skd_ir_image_write(module, &output.stream, &host->context);
 	const SKDStatus closed = host_close(host, path, &output);
 	return status != SKD_STATUS_OK ? host_report(host, path, status) : closed;
 }
 
-// The module is always initialized here. Callers fini it whether or not the read succeeds.
+// Read and verify a module. The module is initialized whether or not the read succeeds and is
+// finalized by the caller.
 SKDStatus bytecode_read(Host* host, SKDString path, SKDIRModule* module) {
 	SKDString bytes;
 	host->file = host_display_name(path);
 	skd_ir_module_init(module, &host->context);
-	const SKDStatus status = host_load(&host->system, path, &module->arena.allocator, &bytes);
-	return status != SKD_STATUS_OK
-		? host_report(host, host->file, status)
-		: skd_ir_image_read(module, bytes, &host->context);
+	SKDStatus status = skd_file_load(SKD_NULLPTR, &host->filesystem, path, &module->arena.allocator,
+		&bytes);
+	if (status != SKD_STATUS_OK) {
+		return host_report(host, host->file, status);
+	}
+	status = skd_ir_image_read(module, bytes, &host->context);
+	return status == SKD_STATUS_OK ? skd_ir_verify(module, &host->context) : status;
+}
+
+SKDStatus bytecode_copy(SKDIRModule* to, const SKDIRModule* from, SKDContext* ctx) {
+	SKDBufferStream buffer;
+	SKDString bytes;
+	SKDStream* const stream = skd_acquire_scratch_stream(ctx, &buffer);
+	SKDStatus status = skd_ir_image_write(from, stream, ctx);
+	if (status == SKD_STATUS_OK) {
+		status = skd_buffer_stream_result(&buffer, &bytes);
+	}
+	if (status == SKD_STATUS_OK) {
+		status = bytecode_read_memory(to, bytes, ctx);
+	}
+	skd_release_scratch_stream(ctx, &buffer);
+	return status;
 }
 
 SKDStatus bytecode_read_memory(SKDIRModule* module, SKDString bytes, SKDContext* ctx) {
@@ -583,4 +768,27 @@ SKDStatus bytecode_read_memory(SKDIRModule* module, SKDString bytes, SKDContext*
 	}
 	skd_memory_copy(clone, skd_slice_data(bytes), length);
 	return skd_ir_image_read(module, skd_string_make(clone, length), ctx);
+}
+
+int host_main(int argc, char** argv, SKDString name, HostAction action) {
+	Host host;
+	SKDIRModule module;
+	host_init(&host);
+	const HostOption opts[] = {
+		HOST_OPTION_OUTPUT(&host),
+		HOST_OPTION_PROFILE(&host)
+	};
+	const HostCLI cli = {
+		name, SKD_STRING("file.sbc"), opts, SKD_COUNTOF(opts), 1, 1, host.paths, &host.n_paths
+	};
+	if (!host_parse_options(&cli, argc, argv)) {
+		host_fini(&host);
+		return 2;
+	}
+	SKDStatus status = bytecode_read(&host, host.paths[0], &module);
+	if (status == SKD_STATUS_OK) {
+		status = action(&host, &module);
+	}
+	skd_ir_module_fini(&module);
+	return host_exit(&host, status);
 }

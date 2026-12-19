@@ -5,8 +5,7 @@
 #include <skd_host.h>
 #include <bto_lex.h>
 #include <skd_hash.h>
-#include <bto_parse.h>
-#include <bto_sema.h>
+#include <bto_compile.h>
 #include <skd_ir_verify.h>
 #include <skd_opt.h>
 #include <skd_link.h>
@@ -72,11 +71,6 @@ static void* budget_realloc(void* udata, void* data, SKDLength old_size, SKDLeng
 static const SKDAllocator BUDGET = {
 	budget_alloc, budget_realloc, budget_free, SKD_NULLPTR
 };
-
-static SKDStatus discard(SKDStream* stream, SKDOffset offset, const void* data, SKDUint64 length) {
-	(void)stream, (void)offset, (void)data, (void)length;
-	return SKD_STATUS_OK;
-}
 
 // Every message is formatted. As much of the start of the latest one as fits is copied to message.
 static SKDUint8 message[512];
@@ -157,10 +151,7 @@ static void check_spans(const BTOASTNode* node, SKDLength length) {
 
 static void parse(SKDString source) {
 	BTOAST ast;
-	BTOParser parser;
-	bto_ast_init(&ast, &context);
-	bto_parse_init(&parser, &ast);
-	bto_parse(&parser, SKD_STRING("fuzz"), source, &context);
+	bto_parse_syntax(SKD_STRING("fuzz"), source, &ast, &context);
 	if (ast.root) {
 		check_spans(ast.root, skd_string_length(source));
 	}
@@ -169,18 +160,18 @@ static void parse(SKDString source) {
 
 static void sema(SKDString source) {
 	BTOAST ast;
-	BTOParser parser;
-	SKDIRModule module;
-	bto_ast_init(&ast, &context);
-	skd_ir_module_init(&module, &context);
-	bto_parse_init(&parser, &ast);
-	bto_parse(&parser, SKD_STRING("fuzz"), source, &context);
-	if (ast.root) {
-		BTOSemaOptions options = bto_sema_default_options();
-		options.eval.steps = FUZZ_STEPS;
-		bto_sema(&ast, skd_agg(SKDIRModules){ SKD_NULLPTR, 0 }, &module, &options, &context);
+	BTOParseOptions parse_options = bto_parse_default_options();
+	parse_options.name = SKD_STRING("fuzz");
+	parse_options.source = source;
+	parse_options.eval.steps = FUZZ_STEPS;
+	if (bto_parse(&parse_options, &ast, &context) == SKD_STATUS_OK) {
+		BTOCompileOptions compile_options = bto_compile_default_options();
+		compile_options.ast = &ast;
+		compile_options.eval.steps = FUZZ_STEPS;
+		SKDIRModule module;
+		bto_compile(&compile_options, &module, &context);
+		skd_ir_module_fini(&module);
 	}
-	skd_ir_module_fini(&module);
 	bto_ast_fini(&ast);
 }
 
@@ -198,16 +189,16 @@ static void generate(const SKDIRModule* module, SKDStream* stream) {
 			continue;
 		}
 		SKDGenOptions options = skd_gen_default_options();
-		const SKDString target = host_string(TARGETS[i % n_runs / 2]);
+		options.target = host_string(TARGETS[i % n_runs / 2]);
 		options.entry = fn->symbol.name;
 		options.environment = host_string(ENVIRONMENTS[i % n_runs / 2][i % 2]);
 		SKDIRModule clone;
 		skd_ir_module_init(&clone, &context);
 		if (skd_ir_module_clone(&clone, module, &context) == SKD_STATUS_OK
-		 && skd_gen_lower(target, &clone, &options, &context) == SKD_STATUS_OK)
+		 && skd_gen_lower(&options, &clone, &context) == SKD_STATUS_OK)
 		{
 			verify(&clone, "lowering");
-			skd_gen(target, &clone, &options, stream, &context);
+			skd_gen(&options, &clone, stream, &context);
 		}
 		skd_ir_module_fini(&clone);
 	}
@@ -215,21 +206,15 @@ static void generate(const SKDIRModule* module, SKDStream* stream) {
 
 static SKDUint64 zeros[256];
 
-static SKDDiagnostic located(const void* udata, SKDLocation at) {
-	(void)udata;
-	(void)at;
-	return skd_diagnostic_bare(SKD_STATUS_INVALID);
-}
-
 static SKDBool by_value(const SKDType* type) {
-	return type->kind != SKD_TYPE_KIND_REFERENCE && skd_const_bounded(type);
+	return type->kind != SKD_TYPE_KIND_REF && skd_const_bounded(type);
 }
 
 static SKDLength leaves(const SKDType* type) {
 	const SKDBool tuple = type->kind == SKD_TYPE_KIND_TUPLE;
 	SKDLength count = tuple ? 0 : skd_const_count(type);
-	for (SKDLength n = tuple ? skd_slice_length(type->parts) : 0, i = 0; i < n; i++) {
-		count += skd_const_count(skd_slice_load(type->parts, i));
+	for (SKDLength n = tuple ? skd_type_length(type) : 0, i = 0; i < n; i++) {
+		count += skd_const_count(skd_type_member(type, i));
 	}
 	return count;
 }
@@ -243,8 +228,8 @@ static void call(SKDVMLoader* loader, const SKDIRFunction* fn, SKDUint32 entry) 
 	SKDConst args[SKD_IR_LIMIT];
 	SKDLength count = leaves(type);
 	SKDBool values = tuple || by_value(type);
-	for (SKDLength n = tuple ? skd_slice_length(type->parts) : 0, k = 0; k < n; k++) {
-		values = values && by_value(skd_slice_load(type->parts, k));
+	for (SKDLength n = tuple ? skd_type_length(type) : 0, k = 0; k < n; k++) {
+		values = values && by_value(skd_type_member(type, k));
 	}
 	for skd_slice_enumerate(k, params) {
 		const SKDType* const param = skd_slice_load(params, k);
@@ -258,47 +243,24 @@ static void call(SKDVMLoader* loader, const SKDIRFunction* fn, SKDUint32 entry) 
 	}
 }
 
-static SKDStatus compile_vm(const SKDIRModule* module, SKDVMLoader* loader, SKDBufferStream* image,
-                            SKDWords* entries)
-{
-	SKDGenOptions options = skd_gen_default_options();
-	SKDString bytes = skd_string_make(SKD_NULLPTR, 0);
-	SKDIRModule clone;
-	options.opt = SKD_OPT_MEM2REG;
-	options.origin = skd_vm_loader_origin(loader);
-	skd_ir_module_init(&clone, &context);
-	SKDStatus status = skd_ir_module_clone(&clone, module, &context);
-	if (status != SKD_STATUS_OK) {
-		goto cleanup;
-	}
-	status = skd_gen(SKD_STRING("VM"), &clone, &options, &image->stream, &context);
-	if (status != SKD_STATUS_OK) {
-		goto cleanup;
-	}
-	status = skd_buffer_stream_result(image, &bytes);
-	if (status != SKD_STATUS_OK) {
-		goto cleanup;
-	}
-	status = skd_vm_loader_load(loader, bytes, entries, SKD_LOCATION_NONE);
-cleanup:
-	skd_ir_module_fini(&clone);
-	return status;
-}
-
 static void run_checked(const SKDIRModule* module, SKDBool checked) {
+	const SKDWords none = { SKD_NULLPTR, 0 };
+	SKDWords entries = none;
 	SKDVMLoader loader;
-	SKDBufferStream image;
-	SKDWords entries = { SKD_NULLPTR, 0 };
-	skd_vm_loader_init(&loader, 1 << 20, checked, located, SKD_NULLPTR, &context);
-	skd_buffer_stream_init(&image, SKD_NULLPTR, &BUDGET);
-	if (compile_vm(module, &loader, &image, &entries) != SKD_STATUS_OK) {
-		goto cleanup;
+	SKDIRModule clone;
+	SKDVMOptions vm = skd_vm_default_options();
+	vm.memory = 1 << 20;
+	vm.checked = checked;
+	skd_vm_loader_init(&vm, &loader, &context);
+	skd_ir_module_init(&clone, &context);
+	if (skd_ir_module_clone(&clone, module, &context) == SKD_STATUS_OK
+	 && skd_vm_loader_compile(&loader, &clone, none, &entries, SKD_LOCATION_NONE) == SKD_STATUS_OK)
+	{
+		for (SKDLength n = skd_slice_length(module->functions), i = 0; i < n; i++) {
+			call(&loader, skd_slice_load(module->functions, i), skd_slice_load(entries, i));
+		}
 	}
-	for (SKDLength n = skd_slice_length(module->functions), i = 0; i < n; i++) {
-		call(&loader, skd_slice_load(module->functions, i), skd_slice_load(entries, i));
-	}
-cleanup:
-	skd_buffer_stream_fini(&image);
+	skd_ir_module_fini(&clone);
 	skd_vm_loader_fini(&loader);
 }
 
@@ -314,20 +276,20 @@ static void trusted(SKDIRModule* module) {
 	SKDOptStats stats;
 	SKDIRModule output;
 	const SKDIRModule* const given[1] = { module };
-	skd_stream_init(&stream, SKD_NULLPTR, discard);
+	skd_stream_init(&stream, SKD_NULLPTR, host_discard);
 	skd_ir_print(&stream, module);
 	skd_ir_image_write(module, &stream, &context);
 	run(module);
 	generate(module, &stream);
 	// Verified modules linked alone must still pass the verifier.
-	skd_ir_module_init(&output, &context);
-	SKDEvalOptions eval = skd_eval_default_options();
-	eval.steps = FUZZ_STEPS;
-	if (skd_link(&output, given, 1, &eval, &context) == SKD_STATUS_OK) {
+	SKDLinkOptions link = skd_link_default_options();
+	link.modules = skd_agg(SKDIRModules){ given, 1 };
+	link.eval.steps = FUZZ_STEPS;
+	if (skd_link(&link, &output, &context) == SKD_STATUS_OK) {
 		verify(&output, "the linker");
 	}
 	skd_ir_module_fini(&output);
-	if (skd_opt(module, SKD_OPT_ALL, &stats, &context) == SKD_STATUS_OK
+	if (skd_opt(SKD_NULLPTR, module, SKD_NULLPTR, &context) == SKD_STATUS_OK
 	 && verify(module, "a pass") == SKD_STATUS_OK)
 	{
 		run(module);

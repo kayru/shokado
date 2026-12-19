@@ -3,6 +3,10 @@
 #include "skd_const.h"
 #include "skd_type.h"
 
+// Deepest nesting of instantiations, where a compile-time value needs a function defined while
+// another is. Each level recurses through frames many times larger than those of other walks.
+#define SKD_IR_INSTANCE_DEPTH (SKD_DEPTH / 16)
+
 typedef struct SKDIRInstantiation SKDIRInstantiation;
 
 #define SKD_IR_INSTANCE_KEY (1ull << 32)
@@ -24,12 +28,11 @@ struct SKDIRInstantiation {
 	SKDIRModule*  module;
 	SKDIRFeatures features;
 	SKDEval*      evaluator;
-	SKDIRLocate   locate;
-	const void*   udata;
 };
 
 #define skd_ir_instance_fail(instancer, at, ...) \
-	(skd_report((instancer)->ctx, (instancer)->locate((instancer)->udata, (at)), __VA_ARGS__), false)
+	(skd_report((instancer)->ctx, (instancer)->locate.fn((instancer)->locate.udata, (at)), \
+		__VA_ARGS__), false)
 
 static SKDUint64 skd_ir_clone_key_table_hash(SKDIRCloneKey key) {
 	const SKDLength bytes = sizeof(SKDUint64) * skd_slice_length(key);
@@ -88,11 +91,11 @@ static SKDBool skd_ir_instance_substitute(SKDIRInstancer* instancer, const SKDTy
 	}
 	SKDTypeTable* const types = &instancer->module->types;
 	skd_type_substitute(types, instancer->ctx, type, instancer->bindings, substituted);
-	if ((*substituted)->depth > SKD_TYPE_DEPTH) {
+	if (skd_type_depth(*substituted) > SKD_TYPE_DEPTH) {
 		return skd_ir_instance_fail(instancer, at,
 			"an instance nests this type more than {} levels deep", (SKDUint32)SKD_TYPE_DEPTH);
 	} else if ((*substituted)->size > SKD_TYPE_SIZE_LIMIT) {
-		const SKDDiagnostic error = instancer->locate(instancer->udata, at);
+		const SKDDiagnostic error = instancer->locate.fn(instancer->locate.udata, at);
 		SKDDiagnostic note = error;
 		note.kind = SKD_DIAGNOSTIC_NOTE;
 		skd_report(instancer->ctx, error, "an instance would make this type too large");
@@ -109,10 +112,12 @@ static SKDBool skd_ir_instance_resolve(SKDIRInstancer* instancer, const SKDType*
                                        const SKDType** instance)
 {
 	SKDIRModule* const module = instancer->module;
-	const SKDString name = callee->as.function;
-	const SKDType* const signature = skd_type_signature(callee);
-	const SKDLength count = skd_slice_length(callee->args);
-	const SKDArg* const args = skd_slice_data(callee->args);
+	const SKDTypeFn* const fn_type = skd_type_as_fn(callee);
+	const SKDString name = fn_type->name;
+	const SKDType* const signature = fn_type->signature;
+	const SKDArgs callee_args = skd_type_fn_args(fn_type);
+	const SKDLength count = skd_slice_length(callee_args);
+	const SKDArg* const args = skd_slice_data(callee_args);
 	SKDLength cursor = SKD_TABLE_START;
 	SKDUint32 found = 0;
 	*generic_id = SKD_IR_TEMPLATE_NONE;
@@ -122,7 +127,7 @@ static SKDBool skd_ir_instance_resolve(SKDIRInstancer* instancer, const SKDType*
 		*instance = resolved.instance;
 		return true;
 	}
-	const SKDBool whole = count == 0 && signature->as.signature.consts != 0;
+	const SKDBool whole = count == 0 && skd_type_has_consts(signature);
 	SKDIRSymbolKind kind;
 	SKDIRFunctions functions;
 	if (count == 0 && !whole) {
@@ -137,9 +142,12 @@ static SKDBool skd_ir_instance_resolve(SKDIRInstancer* instancer, const SKDType*
 		const SKDType* const type = fn->symbol.type;
 		const SKDType* plain = SKD_NULLPTR;
 		if (whole) {
-			SKDType value = *type;
-			value.args = skd_agg(SKDArgs){ SKD_NULLPTR, 0 };
-			skd_type_intern(&module->types, instancer->ctx, value, &plain);
+			const SKDTypeSig* const s = skd_type_as_sig(type);
+			const SKDSigSpec spec = {
+				s->result, skd_type_params(s), skd_agg(SKDArgs){ SKD_NULLPTR, 0 }, s->consts,
+				s->implicits, s->contexts, skd_type_is_const_fn(s)
+			};
+			skd_type_make_sig(&module->types, instancer->ctx, &spec, &plain);
 		}
 		if (count == 0 && type == signature && !fn->instance) {
 			return true;
@@ -151,7 +159,7 @@ static SKDBool skd_ir_instance_resolve(SKDIRInstancer* instancer, const SKDType*
 			continue;
 		}
 		skd_type_substitute(&module->types, instancer->ctx, type, args, instance);
-		skd_type_intern_signature(&module->types, instancer->ctx, *instance, &plain);
+		skd_type_intern_sig(&module->types, instancer->ctx, *instance, &plain);
 		if (plain != signature) {
 			continue;
 		}
@@ -209,7 +217,7 @@ static SKDBool skd_ir_instance_request(SKDIRInstancer* instancer, SKDUint32 temp
 		return skd_ir_instance_fail(instancer, at,
 			"generic functions are instantiated too many times here");
 	}
-	skd_type_intern_signature(&instancer->module->types, instancer->ctx, type, &signature);
+	skd_type_intern_sig(&instancer->module->types, instancer->ctx, type, &signature);
 	SKDIRFunction* const fn = skd_ir_instance_declare(instancer, origin, signature);
 	fn->template_id = template_id;
 	fn->instance = type;
@@ -219,7 +227,7 @@ static SKDBool skd_ir_instance_request(SKDIRInstancer* instancer, SKDUint32 temp
 		SKDUint64 generic_id = SKD_IR_TEMPLATE_NONE;
 		SKDUint32 found = 0;
 		const SKDType* const generic = arg->type;
-		if (generic->kind != SKD_TYPE_KIND_FUNCTION) {
+		if (generic->kind != SKD_TYPE_KIND_FN) {
 			continue;
 		} else if (!skd_ir_instance_resolve(instancer, generic, at, &generic_id, &found, &instance)) {
 			return false;
@@ -256,17 +264,15 @@ static SKDBool skd_ir_instance_nest(SKDIRInstancer* instancer, const SKDIRFuncti
                                     const SKDIRInst* inst, SKDIROperand condition)
 {
 	SKDIRBuilder* const builder = instancer->builder;
+	const SKDIROpcode opcode = skd_ir_opcode(inst);
 	const SKDIRScope scope = (SKDIRScope)skd_ir_flags(inst);
-	const SKDUint32 count = skd_ir_opcode_blocks(skd_ir_opcode(inst));
+	const SKDUint32 count = skd_ir_opcode_blocks(opcode);
 	const SKDBool outer_breaks = instancer->loop_breaks;
 	const SKDLength outer_unrolls = instancer->loop_unrolls;
-	SKDUint32 first;
+	const SKDUint32 first = skd_ir_build_nested(builder, opcode, condition, scope);
 	SKDBool yields = false;
 	SKDUint8 jumped = 0;
-	if (count == 2) {
-		first = skd_ir_build_if(builder, condition, scope);
-	} else {
-		first = skd_ir_build_loop(builder, scope);
+	if (opcode == SKD_IR_LOOP) {
 		instancer->loop_breaks = false;
 		instancer->loop_unrolls = skd_vec_length(instancer->iv_values);
 	}
@@ -286,9 +292,8 @@ static SKDBool skd_ir_instance_nest(SKDIRInstancer* instancer, const SKDIRFuncti
 		jumped |= (SKDUint8)((instancer->unreachable && skd_ir_block_yields(source, from)) << i);
 	}
 	instancer->jumped_arms = jumped;
-	if (count == 2) {
-		instancer->unreachable = !yields;
-	} else {
+	instancer->unreachable = !yields;
+	if (opcode == SKD_IR_LOOP) {
 		instancer->unreachable = !instancer->loop_breaks;
 		instancer->loop_breaks = outer_breaks;
 	}
@@ -318,11 +323,92 @@ static SKDBool skd_ir_instance_operand(SKDIRInstancer* instancer, const SKDIRFun
 }
 
 // Compile-time values of a template are worked out as it is cloned, and scalars become literals.
+// Reference constants are read by evaluation and are not passed to calls or bound to parameters.
 static SKDConst skd_ir_instance_eval_operand(const SKDIRInstancer* instancer,
                                              const SKDIRFunction* source, const SKDIRInst* inst,
                                              SKDLength id, SKDUint64* storage)
 {
-	return skd_ir_eval_operand(instancer->module, source, instancer->constants, inst, id, storage);
+	const SKDIRModule* const module = instancer->module;
+	const SKDType* const type = skd_ir_operand_type(module, source, inst, id);
+	return type->kind == SKD_TYPE_KIND_REF
+		? skd_agg(SKDConst){ type, { SKD_NULLPTR, 0 } }
+		: skd_ir_eval_operand(module, source, instancer->constants, inst, id, storage);
+}
+
+// Whether 'inst' is decided by an operand marked in 'values'. The operands an instruction is
+// decided by are given in the opcode table.
+static SKDBool skd_ir_instance_decided_by(const SKDIRInst* inst, const SKDBitset* values) {
+	const SKDUint32 decided = SKD_IR_OPCODES[skd_ir_opcode(inst)].decided;
+	for (SKDLength i = 0; decided >> i != 0; i++) {
+		if ((decided >> i & 1u) != 0 && !skd_ir_is_literal_at(inst, i)
+		 && skd_bitset_test(values, skd_ir_index(inst, i)))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+static SKDBool skd_ir_instance_settled(void* udata, SKDIRInst* inst) {
+	return !skd_ir_instance_decided_by(inst, ((const SKDIRSpread*)udata)->values);
+}
+
+static SKDBool skd_ir_instance_mark_loop(void* udata, SKDIRInst* inst) {
+	SKDIRSpread* const spread = (SKDIRSpread*)udata;
+	if (skd_ir_opcode(inst) != SKD_IR_LOOP_CONST) {
+		return true;
+	}
+	const SKDIRBlock* const body = skd_ir_block(spread->flow.fn, inst, 0);
+	if (!skd_ir_visit(spread->flow.fn, body, skd_ir_instance_settled, spread)) {
+		skd_ir_spread_mark(spread, skd_ir_result(skd_slice_data(body->insts)->inst));
+		skd_ir_flow_run(&spread->flow);
+	}
+	return true;
+}
+
+// Mark the values of a template that depend on a constant with no value yet. A loop.const is left
+// whole when anything in its body is decided by a marked value, and then its iv is marked too.
+// Loops are visited outside in, so the values a nested loop is decided by are marked before it.
+static void skd_ir_instance_find_unknown(SKDIRInstancer* instancer, const SKDIRFunction* source) {
+	SKDContext* const ctx = instancer->ctx;
+	SKDIRModule* const module = instancer->module;
+	const SKDLength n_values = skd_slice_length(source->values);
+	SKDIRSpread spread;
+	skd_bitset_init(ctx, &instancer->unknown, &instancer->scratch->allocator, n_values);
+	if (!skd_ir_find_unset(module, source, ctx)) {
+		return;
+	}
+	skd_ir_spread_init(&spread, module, source, &instancer->unknown, ctx);
+	for skd_slice_enumerate(value, source->values) {
+		const SKDIRInst* const def = skd_slice_addr(source->values, value)->def;
+		if (def && skd_ir_opcode(def) == SKD_IR_GLOBAL
+		 && skd_ir_global_is_unset(skd_slice_load(module->globals, skd_ir_index(def, 0))))
+		{
+			skd_ir_spread_mark(&spread, (SKDIRValue)value);
+		}
+	}
+	skd_ir_flow_run(&spread.flow);
+	skd_ir_visit(source, skd_ir_body(source), skd_ir_instance_mark_loop, &spread);
+	skd_ir_flow_fini(&spread.flow);
+}
+
+// Whether a compile-time instruction is deferred until a constant has a value, as it is when it is
+// decided by a value depending on that constant. The loop.const, iv.const, and latch.const of a
+// loop are deferred together, as all three are decided by the iv.
+static SKDBool skd_ir_instance_deferred(const SKDIRInstancer* instancer,
+                                        const SKDIRFunction* source, const SKDIRInst* inst)
+{
+	const SKDIROpcode opcode = skd_ir_opcode(inst);
+	const SKDBitset* const unknown = &instancer->unknown;
+	if (opcode == SKD_IR_LOOP_CONST) {
+		const SKDIRInst* const iv = skd_slice_data(skd_ir_block(source, inst, 0)->insts)->inst;
+		return skd_bitset_test(unknown, skd_ir_result(iv));
+	} else if (opcode == SKD_IR_IV_CONST) {
+		return skd_bitset_test(unknown, skd_ir_result(inst));
+	} else if (opcode == SKD_IR_LATCH_CONST) {
+		return skd_bitset_test(unknown, skd_ir_index(inst, 0));
+	}
+	return skd_ir_instance_decided_by(inst, unknown);
 }
 
 static SKDBool skd_ir_instance_fold(SKDIRInstancer* instancer, const SKDIRFunction* source,
@@ -338,22 +424,23 @@ static SKDBool skd_ir_instance_fold(SKDIRInstancer* instancer, const SKDIRFuncti
 	return true;
 }
 
+// Faults on compile-time operands are errors, as in sema and in a 'const fn'.
 static SKDBool skd_ir_instance_evaluate(SKDIRInstancer* instancer, const SKDIRFunction* source,
-                                        const SKDIRInst* inst)
+                                        const SKDIRInst* inst, SKDLocation at, SKDBool* folded)
 {
-	SKDIRModule* const module = instancer->module;
-	const SKDIRValue result = skd_ir_result(inst);
-	const SKDType* const type = skd_ir_value_type(source, result);
-	const SKDIRGlobal* const loaded = skd_ir_loaded_constant(module, source, inst);
-	if (loaded && !skd_ir_global_is_unset(loaded)) {
-		instancer->constants[result] = skd_agg(SKDConst){ type, loaded->data };
-	}
+	const SKDType* const type = skd_ir_value_type(source, skd_ir_result(inst));
 	const SKDAllocator* const allocator = &instancer->scratch->allocator;
-	if (skd_ir_result_count(module, source, inst) != 1 || skd_type_is_generic(type)) {
-		return false;
+	SKDString reason;
+	if (skd_ir_result_count(instancer->module, source, inst) != 1 || skd_type_is_generic(type)) {
+		return true;
 	}
-	return skd_ir_eval_value(instancer->ctx, &instancer->eval, instancer->constants, inst, allocator)
-	    && skd_ir_instance_fold(instancer, source, inst);
+	const SKDIREvalResult evaluated = skd_ir_eval_value(instancer->ctx, &instancer->eval,
+		instancer->constants, inst, allocator, &reason);
+	if (evaluated == SKD_IR_EVAL_UNDEFINED) {
+		return skd_ir_instance_fail(instancer, at, "{}", reason);
+	}
+	*folded = evaluated == SKD_IR_EVAL_OK && skd_ir_instance_fold(instancer, source, inst);
+	return true;
 }
 
 static SKDBool skd_ir_instance_define_undefined(SKDIRInstancer* instancer, SKDUint32 id,
@@ -369,7 +456,7 @@ static SKDBool skd_ir_instance_evaluate_call(SKDIRInstancer* instancer, const SK
 	const SKDType* const type = skd_ir_value_type(source, result);
 	const SKDAllocator* const allocator = &instancer->scratch->allocator;
 	SKDConst value;
-	if (!skd_slice_load(module->functions, function)->symbol.type->as.signature.constant
+	if (!skd_type_is_const_fn(skd_slice_load(module->functions, function)->symbol.type)
 	 || skd_ir_result_count(module, source, inst) != 1 || skd_type_is_generic(type))
 	{
 		return true;
@@ -404,7 +491,7 @@ static void skd_ir_instance_note(SKDIRInstancer* instancer, const SKDIRFunction*
 	const SKDType* const type = skd_ir_value_type(source, result);
 	const SKDIROperand built = instancer->built_values[result];
 	SKDConst* const constant = &instancer->constants[result];
-	if (!instancer->eval.function || !type || skd_type_is_generic(type) || !built.literal
+	if (!instancer->eval.function || skd_type_is_generic(type) || !built.literal
 	 || skd_type_underlying(type)->kind != SKD_TYPE_KIND_SCALAR)
 	{
 		return;
@@ -431,16 +518,18 @@ static SKDBool skd_ir_instance_fix(SKDIRInstancer* instancer, const SKDIRFunctio
                                    const SKDIRInst* inst, SKDLocation at, SKDIROperand* values,
                                    SKDUint32* dropped, const SKDType** type)
 {
-	const SKDType* const whole = skd_type_signature(*type);
+	SKDContext* const ctx = instancer->ctx;
+	const SKDType* const whole = skd_type_sig(*type);
 	const SKDTypes params = skd_type_params(whole);
-	SKDArray(SKDArg, SKD_IR_LIMIT) args;
-	SKDUint64 literals[SKD_IR_LIMIT];
+	const SKDLength n_operands = skd_slice_length(skd_ir_operands(inst));
+	SKDArg* const args = skd_alloca_array(instancer->stack, SKDArg, skd_slice_length(params));
+	SKDUint64* const literals = skd_alloca_array(instancer->stack, SKDUint64, n_operands);
+	SKDLength n_args = 0;
 	SKDLength kept = 1;
 	SKDLength next = 1;
 	const SKDType* plain = SKD_NULLPTR;
-	skd_array_init(args);
 	for skd_slice_enumerate(i, params) {
-		if (skd_type_is_function(skd_slice_load(params, i))) {
+		if (skd_type_is_fn(skd_slice_load(params, i))) {
 			continue;
 		} else if (!skd_type_is_const_param_at(whole, i)) {
 			values[kept++] = values[next++];
@@ -451,17 +540,15 @@ static SKDBool skd_ir_instance_fix(SKDIRInstancer* instancer, const SKDIRFunctio
 		const SKDLength n_lanes = skd_slice_length(constant.values);
 		if (n_lanes == 0) {
 			return skd_ir_instance_fail(instancer, at,
-				"this call has a 'const' argument the instance can't work out");
+				"the 'const' argument of this call cannot be evaluated");
 		}
-		skd_array_push(args, skd_arg_value(constant.type, skd_slice_data(constant.values), n_lanes));
+		args[n_args++] = skd_arg_value(constant.type, skd_slice_data(constant.values), n_lanes);
 		next++;
 	}
 	*dropped = (SKDUint32)(next - kept);
-	skd_type_intern_signature(&instancer->module->types, instancer->ctx, whole, &plain);
-	SKDType value = **type;
-	value.parts = skd_agg(SKDTypes){ &plain, 1 };
-	value.args = skd_agg(SKDArgs){ skd_array_begin(args), skd_array_length(args) };
-	skd_type_intern(&instancer->module->types, instancer->ctx, value, type);
+	skd_type_intern_sig(&instancer->module->types, ctx, whole, &plain);
+	skd_type_intern_fn(&instancer->module->types, ctx, plain,
+		skd_type_as_fn(*type)->name, skd_agg(SKDArgs){ args, n_args }, type);
 	return true;
 }
 
@@ -476,8 +563,11 @@ static SKDBool skd_ir_instance_build(SKDIRInstancer* instancer, const SKDIRFunct
 	const SKDUint32 results = skd_ir_result_count(module, source, inst);
 	const SKDLocation at = slot.location;
 	SKDUint32 opcode = skd_ir_opcode(inst);
-	SKDIROperand values[SKD_IR_LIMIT];
-	const SKDType* types[SKD_IR_LIMIT];
+	// Since building recurses into the blocks of 'slot', its operands and results are on the stack
+	// of the execute.
+	SKDIROperand* const values =
+		skd_alloca_array(instancer->stack, SKDIROperand, skd_slice_length(operands));
+	const SKDType** const types = skd_alloca_array(instancer->stack, const SKDType*, results);
 	const SKDType* type = SKD_NULLPTR;
 	SKDIROperand* const first = &instancer->built_values[result];
 	const SKDBool evaluates = instancer->eval.function == source;
@@ -486,8 +576,10 @@ static SKDBool skd_ir_instance_build(SKDIRInstancer* instancer, const SKDIRFunct
 	SKDBool folded = false;
 	skd_ir_builder_locate(builder, at);
 	if (evaluates && opcode != SKD_IR_CALL && opcode != SKD_IR_CALL_CONST
-	 && skd_ir_instance_evaluate(instancer, source, inst))
+	 && !skd_ir_instance_evaluate(instancer, source, inst, at, &folded))
 	{
+		return false;
+	} else if (folded) {
 		return true;
 	}
 	for skd_slice_enumerate(i, operands) {
@@ -501,19 +593,20 @@ static SKDBool skd_ir_instance_build(SKDIRInstancer* instancer, const SKDIRFunct
 			return false;
 		}
 	}
-	if (skd_ir_is_typed(opcode)) {
+	if (skd_ir_names_type(opcode)) {
 		const SKDType* const named = skd_slice_load(module->named, *skd_slice_data(operands));
 		if (!skd_ir_instance_substitute(instancer, named, at, &type)) {
 			return false;
 		}
+		const SKDUint32 count = (SKDUint32)skd_slice_length(operands) - 1;
 		*first = opcode == SKD_IR_CONVERT
 			? skd_ir_build_convert(builder, values[1], type, types[0])
-			: skd_ir_build_cast(builder, (SKDIROpcode)opcode, types[0], values[1], type);
+			: skd_ir_build_typed(builder, (SKDIROpcode)opcode, types[0], type, values + 1, count);
 		return true;
-	} else if (opcode == SKD_IR_IV_CONST) {
+	} else if (opcode == SKD_IR_IV_CONST && !skd_ir_instance_deferred(instancer, source, inst)) {
 		*first = skd_ir_build_literal(builder, types[0], skd_vec_last(instancer->iv_values));
 		return true;
-	} else if (opcode == SKD_IR_IF || opcode == SKD_IR_LOOP) {
+	} else if (skd_ir_opcode_blocks((SKDIROpcode)opcode) != 0) {
 		return skd_ir_instance_nest(instancer, source, inst, values[0]);
 	} else if (opcode == SKD_IR_CALL_CONST) {
 		const SKDIRCallee callee = skd_slice_load(source->callees, *skd_slice_data(operands));
@@ -522,7 +615,7 @@ static SKDBool skd_ir_instance_build(SKDIRInstancer* instancer, const SKDIRFunct
 		if (!skd_ir_instance_substitute(instancer, callee.type, at, &type)) {
 			return false;
 		} else if (generic_id == SKD_IR_TEMPLATE_NONE
-		        && skd_type_signature(type)->as.signature.consts != 0
+		        && skd_type_has_consts(skd_type_sig(type))
 		        && !skd_ir_instance_fix(instancer, source, inst, at, values, &dropped, &type))
 		{
 			return false;
@@ -549,10 +642,13 @@ static SKDBool skd_ir_instance_build(SKDIRInstancer* instancer, const SKDIRFunct
 		if (!skd_ir_instance_substitute(instancer, from, at, &type)) {
 			return false;
 		}
-		skip = 1;
 		const SKDScalarKind kind = skd_type_scalar_of(type).kind;
 		const SKDUint32 arity = (SKDUint32)skd_slice_length(operands) - 1;
 		opcode = skd_ir_pick(*skd_slice_data(operands), kind, arity);
+		skip = !skd_ir_names_type(opcode);
+		if (!skip && !skd_ir_name_type(module, instancer->ctx, type, &values[0].word)) {
+			return false;
+		}
 	}
 	if (evaluates && opcode == SKD_IR_CALL && dropped == 0
 	 && !skd_ir_instance_evaluate_call(instancer, source, inst, values[0].word, at, &folded))
@@ -595,7 +691,7 @@ static SKDBool skd_ir_instance_fold_if(SKDIRInstancer* instancer, const SKDIRFun
 	const SKDConst test = skd_ir_instance_eval_operand(instancer, source, inst, 0, &literal);
 	if (skd_slice_length(test.values) == 0) {
 		return skd_ir_instance_fail(instancer, slot->location,
-			"this constant if has a condition the instance can't work out");
+			"the condition of this constant if cannot be evaluated");
 	}
 	const SKDLength pick = *skd_slice_data(test.values) == 0;
 	if (!skd_ir_instance_splice(instancer, source, skd_ir_block(source, inst, pick))) {
@@ -625,7 +721,7 @@ static SKDBool skd_ir_instance_latch(SKDIRInstancer* instancer, const SKDIRFunct
 	const SKDConst next = skd_ir_instance_eval_operand(instancer, source, slot->inst, 1, &literal);
 	if (skd_slice_length(next.values) == 0) {
 		return skd_ir_instance_fail(instancer, slot->location,
-			"this constant for loop has a step the instance can't work out");
+			"the step of this constant for loop cannot be evaluated");
 	}
 	instancer->latch_value = *skd_slice_data(next.values);
 	instancer->latched = true;
@@ -659,7 +755,7 @@ static SKDBool skd_ir_instance_unroll(SKDIRInstancer* instancer, const SKDIRFunc
 	const SKDConst start = skd_ir_instance_eval_operand(instancer, source, iv, 0, &literal);
 	if (skd_slice_length(start.values) == 0) {
 		return skd_ir_instance_fail(instancer, slot->location,
-			"this constant for loop has a start the instance can't work out");
+			"the start of this constant for loop cannot be evaluated");
 	}
 	instancer->latch_value = *skd_slice_data(start.values);
 	do {
@@ -698,20 +794,24 @@ static SKDBool skd_ir_instance_build_blocks(SKDIRInstancer* instancer, const SKD
 				break;
 			}
 			const SKDIROpcode opcode = skd_ir_opcode(list[i].inst);
-			const SKDBool branches = opcode == SKD_IR_IF || opcode == SKD_IR_IF_CONST;
-			const SKDLength phis = branches ? skd_ir_count_phis(block, i + 1) : 0;
-			if (opcode == SKD_IR_BR) {
+			const SKDBool deferred = skd_ir_instance_deferred(instancer, source, list[i].inst);
+			const SKDBool folded = SKD_IR_OPCODES[opcode].phase == SKD_IR_PHASE_CONST && !deferred;
+			const SKDLength phis = skd_ir_is_if(opcode) ? skd_ir_count_phis(block, i + 1) : 0;
+			if (deferred && skd_slice_length(skd_type_generics(source->symbol.type)) != 0) {
+				return skd_ir_instance_fail(instancer, list[i].location,
+					"a constant if or for in a generic function cannot depend on a feature yet");
+			} else if (opcode == SKD_IR_BR) {
 				skd_ir_build_branch(builder, skd_ir_next(source, block)->fast);
-			} else if (opcode == SKD_IR_IF_CONST) {
+			} else if (opcode == SKD_IR_IF_CONST && folded) {
 				if (!skd_ir_instance_fold_if(instancer, source, list + i, phis)) {
 					return false;
 				}
 				i += phis;
-			} else if (opcode == SKD_IR_LOOP_CONST) {
+			} else if (opcode == SKD_IR_LOOP_CONST && folded) {
 				if (!skd_ir_instance_unroll(instancer, source, list + i)) {
 					return false;
 				}
-			} else if (opcode == SKD_IR_LATCH_CONST) {
+			} else if (opcode == SKD_IR_LATCH_CONST && folded) {
 				if (!skd_ir_instance_latch(instancer, source, list + i)) {
 					return false;
 				}
@@ -721,7 +821,7 @@ static SKDBool skd_ir_instance_build_blocks(SKDIRInstancer* instancer, const SKD
 				}
 				skd_ir_instance_note(instancer, source, list[i].inst);
 			}
-			if (opcode != SKD_IR_IF) {
+			if (!skd_ir_is_if(opcode) || folded) {
 				continue;
 			}
 			for (SKDLength k = 1; k <= phis; k++) {
@@ -747,6 +847,7 @@ static void skd_ir_instance_begin(SKDIRInstancer* instancer, SKDIRFunction* fn,
 	skd_vec_clear(instancer->pending_phis);
 	skd_map_clear(&instancer->substituted);
 	skd_arena_reset(instancer->scratch);
+	skd_ir_instance_find_unknown(instancer, source);
 	instancer->eval.function = SKD_NULLPTR;
 	instancer->unreachable = instancer->loop_breaks = false;
 	instancer->loop_unrolls = 0;
@@ -766,30 +867,23 @@ static SKDBool skd_ir_instance_end(SKDIRInstancer* instancer, const SKDIRFunctio
 	return true;
 }
 
-// The root of a shared argument is a global and the steps from it, or a handle value with layers
-// taken. Constant steps go in the key. Run-time steps and handle values are passed
-// to the clone.
+// The root of a shared argument is a global and the steps from it, a handle value with layers
+// taken, or a texture joined with a sampler. Constant steps go in the key. Run-time steps and
+// handle values are passed to the clone.
 static SKDBool skd_ir_clone_shared(const SKDType* type) {
-	return skd_type_is_shared(type) || skd_type_handles(type);
+	return skd_type_is_shared(type) || skd_type_has_handles(type);
 }
 
 static SKDBool skd_ir_clone_heaped(const SKDIRModule* module, const SKDIRFunction* fn,
                                    SKDIRValue value)
 {
-	const SKDIRInst* inst = skd_slice_addr(fn->values, value)->def;
-	for (; inst; inst = skd_slice_addr(fn->values, value)->def) {
-		const SKDIROpcode opcode = skd_ir_opcode(inst);
-		if (opcode == SKD_IR_GLOBAL) {
-			const SKDIRGlobal* const global = skd_slice_load(module->globals, skd_ir_index(inst, 0));
-			return global->binding.kind == SKD_IR_BIND_HEAP;
-		} else if (opcode != SKD_IR_LOAD && opcode != SKD_IR_ACCESS && opcode != SKD_IR_EXTRACT
-		        && opcode != SKD_IR_LAYER)
-		{
-			return false;
-		}
-		value = skd_ir_index(inst, 0);
+	static const SKDIROpcode STEPS[] = { SKD_IR_LOAD, SKD_IR_ACCESS, SKD_IR_EXTRACT, SKD_IR_LAYER };
+	const SKDIRValue traced = skd_ir_trace(fn, value, STEPS, SKD_COUNTOF(STEPS));
+	const SKDIRInst* const root = skd_ir_value_def(fn, traced);
+	if (!root || skd_ir_opcode(root) != SKD_IR_GLOBAL) {
+		return false;
 	}
-	return false;
+	return skd_slice_load(module->globals, skd_ir_index(root, 0))->binding.kind == SKD_IR_BIND_HEAP;
 }
 
 static SKDBool skd_ir_clone_trace(SKDIRInstancer* instancer, const SKDIRFunction* fn,
@@ -799,6 +893,9 @@ static SKDBool skd_ir_clone_trace(SKDIRInstancer* instancer, const SKDIRFunction
 	const SKDIRValueInfo info = skd_slice_load(fn->values, value);
 	const SKDUint32 opcode = info.def ? skd_ir_opcode(info.def) : SKD_IR_NOP;
 	const SKDBool global = opcode == SKD_IR_GLOBAL;
+	if (opcode == SKD_IR_NURI && !skd_ir_is_literal_at(info.def, 0)) {
+		return skd_ir_clone_trace(instancer, fn, skd_ir_index(info.def, 0), rooted);
+	}
 	const SKDBool loaded = (opcode == SKD_IR_LOAD || opcode == SKD_IR_EXTRACT)
 	                    && skd_ir_clone_heaped(instancer->module, fn, value);
 	const SKDBool step = opcode == SKD_IR_ACCESS || opcode == SKD_IR_LAYER || opcode == SKD_IR_TEXEL
@@ -807,7 +904,7 @@ static SKDBool skd_ir_clone_trace(SKDIRInstancer* instancer, const SKDIRFunction
 	const SKDBool keyed = global || step || sampled || loaded;
 	skd_ir_clone_push(instancer, keyed ? opcode : (SKDUint32)SKD_IR_NOP);
 	skd_ir_clone_push(instancer, (SKDAddress)info.type);
-	*rooted |= global || opcode == SKD_IR_LAYER;
+	*rooted |= global || sampled || opcode == SKD_IR_LAYER;
 	if (global) {
 		skd_ir_clone_push(instancer, skd_ir_index(info.def, 0));
 		return true;
@@ -818,7 +915,7 @@ static SKDBool skd_ir_clone_trace(SKDIRInstancer* instancer, const SKDIRFunction
 		    && skd_ir_clone_trace(instancer, fn, skd_ir_index(info.def, 1), rooted);
 	} else if (!step) {
 		skd_vec_push(ctx, instancer->runtime_steps, skd_ir_value(value));
-		return info.type->kind != SKD_TYPE_KIND_REFERENCE;
+		return info.type->kind != SKD_TYPE_KIND_REF;
 	}
 	const SKDLength n_operands = skd_slice_length(skd_ir_operands(info.def));
 	skd_ir_clone_push(instancer, n_operands);
@@ -928,10 +1025,12 @@ static SKDBool skd_ir_clone_call(SKDIRInstancer* instancer, SKDIRFunction* fn, S
 		return skd_ir_instance_fail(instancer, slot->location,
 			"functions are cloned too many times here for the globals their arguments refer to");
 	}
-	skd_array_store(types, 0, skd_type_result(callee->symbol.type));
-	SKDType value = skd_type_compose(SKD_TYPE_KIND_SIGNATURE, skd_array_begin(types), count);
-	value.as.signature.arity = count - 1;
-	skd_type_intern(&instancer->module->types, ctx, value, &signature);
+	const SKDSigSpec spec = {
+		skd_type_result(callee->symbol.type),
+		skd_agg(SKDTypes){ skd_array_begin(types) + 1, count - 1 },
+		skd_agg(SKDArgs){ SKD_NULLPTR, 0 }, 0, 0, 0, false
+	};
+	skd_type_make_sig(&instancer->module->types, ctx, &spec, &signature);
 	SKDIRFunction* const clone = skd_ir_instance_declare(instancer, callee, signature);
 	// Shared parameters with a root are dropped and rebuilt from it before the body.
 	SKDLength at = first + 1;
@@ -972,6 +1071,7 @@ static SKDBool skd_ir_instance_resolve_calls(SKDIRInstancer* instancer, SKDIRFun
 		}
 	}
 	fn->callees = skd_agg(SKDIRCallees){ skd_slice_data(fn->callees), 0 };
+	skd_ir_edited(instancer->module, fn);
 	return true;
 }
 
@@ -1017,7 +1117,7 @@ static SKDBool skd_ir_instance_define(SKDIRInstancer* instancer, SKDUint32 id) {
 	skd_ir_instance_begin(instancer, fn, source);
 	instancer->eval.function = source;
 	for skd_slice_each(const SKDIRValue, arg, source->args) {
-		while (generic < count && !skd_type_is_constant(skd_slice_load(generics, generic))) {
+		while (generic < count && !skd_arg_is_constant(skd_slice_load(generics, generic))) {
 			generic++;
 		}
 		if (generic < count) {
@@ -1026,7 +1126,8 @@ static SKDBool skd_ir_instance_define(SKDIRInstancer* instancer, SKDUint32 id) {
 			instancer->built_values[*arg] = skd_ir_value(next++);
 		}
 	}
-	return skd_ir_instance_end(instancer, source);
+	return skd_ir_instance_end(instancer, source)
+	    && (!source->untrusted || skd_ir_verify_function(&instancer->verifier, fn) == SKD_STATUS_OK);
 }
 
 static SKDBool skd_ir_instance_define_undefined(SKDIRInstancer* instancer, SKDUint32 id,
@@ -1051,6 +1152,7 @@ static SKDBool skd_ir_instance_define_undefined(SKDIRInstancer* instancer, SKDUi
 	SKD_IR_INSTANCE_FUNCTION_SCRATCH(&outer, SKD_IR_INSTANCE_RESTORE, SKD_IR_INSTANCE_RESTORE,
 		SKD_IR_INSTANCE_RESTORE, SKD_IR_INSTANCE_RESTORE)
 	instancer->scratch = outer.scratch;
+	instancer->unknown = outer.unknown;
 	instancer->eval = outer.eval;
 	instancer->bindings = outer.bindings;
 	instancer->unreachable = outer.unreachable;
@@ -1130,14 +1232,18 @@ static SKDBool skd_ir_instance_clone_calls(SKDIRInstancer* instancer, SKDIRFunct
 }
 
 static SKDBool skd_ir_instance_run(SKDIRInstancer* instancer, SKDLength first) {
-	const SKDIRModule* const module = instancer->module;
+	SKDIRModule* const module = instancer->module;
 	const SKDIRFunctions functions = module->functions;
 	const SKDLength n_functions = skd_slice_length(functions);
 	for (SKDLength i = first; i < n_functions; i++) {
 		SKDIRFunction* const fn = skd_slice_load(functions, i);
-		if (skd_slice_length(fn->callees) != 0 && !skd_ir_instance_resolve_calls(instancer, fn)) {
+		const SKDBool resolved =
+			skd_slice_length(fn->callees) == 0 || skd_ir_instance_resolve_calls(instancer, fn);
+		if (!resolved) {
 			return false;
-		} else if (!fn->instance && skd_ir_has_const_ops(fn) && !skd_ir_find_unset(module, fn)) {
+		} else if (!fn->instance
+		        && (skd_ir_summary(module, fn, instancer->ctx)->flags & SKD_IR_SUMMARY_CONST_OPS))
+		{
 			skd_ir_instance_mark_pending(instancer, (SKDUint32)i);
 		}
 	}
@@ -1181,8 +1287,7 @@ static SKDBool skd_ir_instance_close(SKDIRInstancer* instancer, SKDBool done) {
 #undef SKD_IR_INSTANCE_FUNCTION_SCRATCH
 
 void skd_ir_instancer_init(SKDIRInstancer* instancer, SKDIRBuilder* builder,
-                           const SKDAllocator* allocator, SKDEval* evaluator, SKDIRLocate locate,
-                           const void* udata)
+                           const SKDAllocator* allocator, SKDEval* evaluator)
 {
 	SKDContext* const ctx = builder->ctx;
 	skd_memory_fill(instancer, 0, sizeof *instancer);
@@ -1191,20 +1296,22 @@ void skd_ir_instancer_init(SKDIRInstancer* instancer, SKDIRBuilder* builder,
 	instancer->builder = builder;
 	instancer->evaluator = evaluator;
 	instancer->allocator = allocator;
-	instancer->locate = locate;
-	instancer->udata = udata;
+	instancer->locate = evaluator->loader.locate;
 	instancer->eval.module = builder->module;
 	instancer->eval.flags = SKD_IR_EVAL_PORTABLE;
 	skd_map_new(ctx, &instancer->clones, allocator, skd_acquire_seed(ctx), 16);
 	skd_map_new(ctx, &instancer->resolved_callees, allocator, skd_acquire_seed(ctx), 8);
+	skd_ir_verifier_init(&instancer->verifier, builder->module, ctx);
 }
 
 void skd_ir_instancer_fini(SKDIRInstancer* instancer) {
+	skd_ir_verifier_fini(&instancer->verifier);
 	skd_map_delete(&instancer->resolved_callees);
 	skd_map_delete(&instancer->clones);
 }
 
-SKDBool skd_ir_instancer_instantiate(SKDIRInstancer* instancer) {
+SKDBool skd_ir_instancer_instantiate(SKDIRInstancer* instancer, SKDStack* stack) {
+	instancer->stack = stack;
 	if (instancer->n_functions == skd_slice_length(instancer->module->functions)) {
 		return true;
 	}
@@ -1212,9 +1319,10 @@ SKDBool skd_ir_instancer_instantiate(SKDIRInstancer* instancer) {
 	return skd_ir_instance_close(instancer, skd_ir_instance_run(instancer, first));
 }
 
-SKDBool skd_ir_instancer_request(SKDIRInstancer* instancer, SKDUint32 template_id,
+SKDBool skd_ir_instancer_request(SKDIRInstancer* instancer, SKDStack* stack, SKDUint32 template_id,
                                  const SKDType* type, SKDLocation at, SKDUint32* id)
 {
+	instancer->stack = stack;
 	const SKDLength first = skd_ir_instance_open(instancer);
 	const SKDBool done = skd_ir_instance_request(instancer, template_id, type, at, id)
 	                  && skd_ir_instance_run(instancer, first);
@@ -1237,7 +1345,7 @@ static void skd_ir_instance_fill_feature(SKDIRInstantiation* job, SKDIRGlobal* g
 	SKDContext* const ctx = job->ctx;
 	const SKDType* const type = global->symbol.type;
 	const SKDString name = global->symbol.name;
-	const SKDTypes fields = skd_type_params(type);
+	const SKDTypeFields fields = skd_type_fields(type);
 	const SKDLength n_fields = skd_slice_length(fields);
 	const SKDUint64 n_bytes = skd_slice_length(payload);
 	const SKDAllocator* const allocator = &job->module->arena.allocator;
@@ -1248,10 +1356,10 @@ static void skd_ir_instance_fill_feature(SKDIRInstantiation* job, SKDIRGlobal* g
 	SKDUint64* const lanes = SKD_ALLOC_ARRAY(ctx, allocator, SKDUint64, n_fields, false);
 	skd_const_load(type, skd_slice_data(payload), lanes, &at);
 	for skd_slice_enumerate(i, fields) {
-		const SKDType* const field = skd_slice_load(fields, i);
-		if (!skd_ir_instance_has_value(field, lanes[i])) {
+		const SKDTypeField* const field = skd_slice_addr(fields, i);
+		if (!skd_ir_instance_has_value(field->type, lanes[i])) {
 			skd_fail(ctx, SKD_STATUS_INVALID, "expected a value of '{}' for '{}.{}' but found {}",
-				field, name, type->as.structure.names[i], lanes[i]);
+				field->type, name, field->name, lanes[i]);
 		}
 	}
 	global->data = skd_agg(SKDIRImms){ lanes, n_fields };
@@ -1281,37 +1389,44 @@ static void skd_ir_instance_fill_features(SKDIRInstantiation* job) {
 	}
 }
 
-static void skd_ir_instance_execute(void* udata) {
+static void skd_ir_instance_execute(SKDStack* stack, void* udata) {
 	SKDIRInstantiation* const job = (SKDIRInstantiation*)udata;
 	SKDContext* const ctx = job->ctx;
+	const SKDAllocator* const allocator = &stack->arena->allocator;
 	skd_ir_instance_fill_features(job);
-	SKDArena* const scratch = skd_acquire_scratch(ctx);
-	const SKDAllocator* const allocator = &scratch->allocator;
 	SKDIRBuilder builder;
 	SKDIRInstancer instancer;
 	skd_ir_builder_init(&builder, job->module, ctx);
 	skd_eval_acquire(job->evaluator);
-	skd_ir_instancer_init(&instancer, &builder, allocator, job->evaluator, job->locate, job->udata);
-	const SKDBool done = skd_ir_instancer_instantiate(&instancer)
+	skd_ir_instancer_init(&instancer, &builder, allocator, job->evaluator);
+	const SKDBool done = skd_ir_instancer_instantiate(&instancer, stack)
 	                  && skd_ir_builder_finish(&builder) == SKD_STATUS_OK;
 	skd_ir_instancer_fini(&instancer);
 	skd_ir_builder_fini(&builder);
 	skd_eval_release(job->evaluator);
-	skd_release_scratch(ctx, scratch);
 	if (!done) {
 		skd_raise(ctx, SKD_STATUS_INVALID);
 	}
 }
 
-SKDStatus skd_ir_instantiate(SKDIRModule* module, SKDIRFeatures features,
-                             const SKDEvalOptions* options, SKDContext* ctx, SKDIRLocate locate,
-                             const void* udata)
+SKDIRInstantiateOptions skd_ir_instantiate_default_options(void) {
+	SKDIRInstantiateOptions options;
+	skd_memory_fill(&options, 0, sizeof options);
+	options.eval = skd_eval_default_options();
+	return options;
+}
+
+SKDStatus skd_ir_instantiate(const SKDIRInstantiateOptions* options, SKDIRModule* module,
+                             SKDContext* ctx)
 {
+	const SKDIRInstantiateOptions defaults = skd_ir_instantiate_default_options();
+	const SKDIRInstantiateOptions* const active = options ? options : &defaults;
 	SKDEval evaluator;
-	SKDIRInstantiation job = { ctx, module, features, &evaluator, locate, udata };
-	skd_eval_init(&evaluator, options, locate, udata, ctx);
+	SKDIRInstantiation job = { ctx, module, active->features, &evaluator };
+	skd_eval_init(&active->eval, &evaluator, ctx);
 	skd_profile_begin(ctx, SKD_STRING("instantiate"));
 	const SKDStatus status = skd_context_execute(ctx, skd_ir_instance_execute, &job);
+	skd_ir_renumbered(module);
 	skd_eval_fini(&evaluator);
 	return skd_profile_end(ctx, status);
 }

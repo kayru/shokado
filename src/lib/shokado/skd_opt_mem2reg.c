@@ -10,6 +10,7 @@ typedef struct SKDOptChange      SKDOptChange;
 typedef struct SKDOptMerge       SKDOptMerge;
 typedef struct SKDOptCarry       SKDOptCarry;
 typedef struct SKDOptPromoteLoop SKDOptPromoteLoop;
+typedef struct SKDOptLoopStores  SKDOptLoopStores;
 
 #define SKD_OPT_CANDIDATE 0xffffffffu
 struct SKDOptChange {
@@ -35,81 +36,98 @@ struct SKDOptPromoteLoop {
 	SKDLength n_carried;
 };
 
+struct SKDOptLoopStores {
+	SKDUint32 first;
+	SKDUint32 last;
+	SKDUint32 enter;
+	SKDUint32 exit;
+	SKDBool   unrolled;
+};
+
 struct SKDOptPromote {
 	SKDIRPass                 pass;
 	SKDLength                 promoted;
-	SKDUint32*                slot_of;  // backed by SKDIRPass::scratch
-	SKDIROperand*             current;  // backed by the same arena as slot_of
-	const SKDType**           types;    // backed by the same arena as slot_of
-	SKDUint32*                seen;     // backed by the same arena as slot_of
-	SKDLength*                merge_at; // last merge position of each slot, backed by the same arena as slot_of
+	SKDUint32*                slot_of;       // backed by SKDIRPass::scratch
+	SKDUint32*                first_load;    // DFS timestamp of first load per value, backed by the same arena as slot_of
+	SKDUint32*                last_load;     // DFS timestamp of last load per value, backed by the same arena as slot_of
+	SKDUint32*                slot_first;    // DFS timestamp of first load per slot, backed by the same arena as slot_of
+	SKDUint32*                slot_last;     // DFS timestamp of last load per slot, backed by the same arena as slot_of
+	SKDUint32*                carried_depth; // active enclosing loops carrying each slot, backed by the same arena as slot_of
+	SKDUint32                 clock;
+	SKDIROperand*             current;       // backed by the same arena as slot_of
+	const SKDType**           types;         // backed by the same arena as slot_of
+	SKDUint32*                seen;          // backed by the same arena as slot_of
+	SKDLength*                merge_at;      // last merge position of each slot, backed by the same arena as slot_of
 	SKDUint32                 stamp;
-	SKDVec(SKDOptChange)      trail;    // backed by a scratch arena of the context
-	SKDVec(SKDOptMerge)       merges;   // backed by a scratch arena of the context
-	SKDVec(SKDOptCarry)       carried;  // backed by a scratch arena of the context
-	SKDVec(SKDOptPromoteLoop) loops;    // backed by a scratch arena of the context
+	SKDVec(SKDOptChange)      trail;         // backed by a scratch arena of the context
+	SKDVec(SKDOptMerge)       merges;        // backed by a scratch arena of the context
+	SKDVec(SKDOptCarry)       carried;       // backed by a scratch arena of the context
+	SKDVec(SKDOptPromoteLoop) loops;         // backed by a scratch arena of the context
+	SKDOptLoopStores*         ranges;        // stores and load intervals per block, backed by the same arena as slot_of
+	SKDVec(SKDIRValue)        stores;        // pointer of every store, in the order of the walk, backed by a scratch arena of the context
 };
 
 static void skd_opt_promote_block(SKDOptPromote* promote, SKDIRBlock* block);
 
-static SKDBool skd_opt_mark_stores(void* udata, SKDIRInst* inst) {
-	SKDOptPromote* const promote = (SKDOptPromote*)udata;
-	if (skd_ir_opcode(inst) == SKD_IR_STORE) {
-		promote->slot_of[*skd_slice_data(skd_ir_operands(inst))] = 0;
-	}
-	return true;
-}
+static SKDBool skd_opt_is_promotable_loop(const SKDOptPromote* promote, const SKDIRInst* inst);
 
-static SKDBool skd_opt_has_unrolled_edges(const SKDIRFunction* fn, const SKDIRBlock* block,
-                                          SKDBool unrolled)
+static void skd_opt_find_stores(SKDOptPromote* promote, const SKDIRBlock* block, SKDUint32 loop,
+                                SKDBool unrolled)
 {
+	const SKDIRFunction* const fn = promote->pass.function;
+	SKDOptLoopStores* const loops = promote->ranges;
 	for (; block; block = skd_ir_next(fn, block)) {
 		for skd_slice_each(const SKDIRSlot, elem, block->insts) {
-			const SKDIROpcode opcode = skd_ir_opcode(elem->inst);
-			const SKDBool inner = unrolled || opcode == SKD_IR_LOOP_CONST;
-			const SKDUint32 n_blocks = opcode == SKD_IR_LOOP ? 0 : skd_ir_opcode_blocks(opcode);
-			if (unrolled && (opcode == SKD_IR_BREAK || opcode == SKD_IR_CONTINUE)) {
-				return true;
+			const SKDIRInst* const inst = elem->inst;
+			const SKDIROpcode opcode = skd_ir_opcode(inst);
+			const SKDBool access = opcode == SKD_IR_LOAD || opcode == SKD_IR_STORE;
+			if (opcode == SKD_IR_STORE) {
+				skd_vec_push(promote->pass.ctx, promote->stores, skd_ir_index(inst, 0));
+			} else if (opcode == SKD_IR_LOAD) {
+				const SKDIRValue pointer = skd_ir_index(inst, 0);
+				const SKDUint32 time = ++promote->clock;
+				if (promote->first_load[pointer] == 0) {
+					promote->first_load[pointer] = time;
+				}
+				promote->last_load[pointer] = time;
 			}
-			for (SKDUint32 j = 0; j < n_blocks; j++) {
-				if (skd_opt_has_unrolled_edges(fn, skd_ir_block(fn, elem->inst, j), inner)) {
-					return true;
+			for skd_slice_enumerate(i, skd_ir_operands(inst)) {
+				if ((i != 0 || !access) && !skd_ir_is_literal_at(inst, i)) {
+					promote->slot_of[skd_ir_index(inst, i)] = 0;
+				}
+			}
+			loops[loop].unrolled |= unrolled && (opcode == SKD_IR_BREAK || opcode == SKD_IR_CONTINUE);
+			for (SKDUint32 m = skd_ir_opcode_blocks(opcode), j = 0; j < m; j++) {
+				const SKDUint32 arm = skd_ir_block_of(inst, j);
+				const SKDBool nested = opcode == SKD_IR_LOOP;
+				loops[arm].first = (SKDUint32)skd_vec_length(promote->stores);
+				loops[arm].enter = promote->clock;
+				skd_opt_find_stores(promote, skd_ir_block(fn, inst, j), nested ? arm : loop,
+					!nested && (unrolled || opcode == SKD_IR_LOOP_CONST));
+				loops[arm].last = (SKDUint32)skd_vec_length(promote->stores);
+				loops[arm].exit = promote->clock;
+			}
+			if ((opcode == SKD_IR_LOOP || opcode == SKD_IR_LOOP_CONST)
+			 && !skd_opt_is_promotable_loop(promote, inst))
+			{
+				const SKDOptLoopStores range = loops[skd_ir_block_of(inst, 0)];
+				for (SKDUint32 i = range.first; i < range.last; i++) {
+					promote->slot_of[promote->stores[i]] = 0;
 				}
 			}
 		}
 	}
-	return false;
 }
 
-static SKDBool skd_opt_is_promotable_loop(const SKDIRFunction* fn, const SKDIRInst* inst) {
+static SKDBool skd_opt_is_promotable_loop(const SKDOptPromote* promote, const SKDIRInst* inst) {
+	const SKDIRFunction* const fn = promote->pass.function;
 	const SKDIRBlock* const body = skd_ir_block(fn, inst, 0);
 	if (skd_ir_opcode(inst) != SKD_IR_LOOP) {
 		return false;
 	} else if (body->continues + 1 > SKD_IR_LIMIT || body->breaks > SKD_IR_LIMIT) {
 		return false;
 	}
-	return !skd_opt_has_unrolled_edges(fn, body, false);
-}
-
-static SKDBool skd_opt_mark_escapes(void* udata, SKDIRInst* inst) {
-	SKDOptPromote* const promote = (SKDOptPromote*)udata;
-	const SKDIRFunction* const fn = promote->pass.function;
-	const SKDIROpcode opcode = skd_ir_opcode(inst);
-	const SKDIRValues operands = skd_ir_operands(inst);
-	const SKDBool access = opcode == SKD_IR_LOAD || opcode == SKD_IR_STORE;
-	// Allocas are only candidates while used as the pointer of a load or store. Any other use, even
-	// as the value of a store, counts as the address escaping.
-	for skd_slice_enumerate(i, operands) {
-		if ((i != 0 || !access) && !skd_ir_is_literal_at(inst, i)) {
-			promote->slot_of[skd_slice_load(operands, i)] = 0;
-		}
-	}
-	if (opcode != SKD_IR_LOOP && opcode != SKD_IR_LOOP_CONST) {
-		return true;
-	} else if (skd_opt_is_promotable_loop(fn, inst)) {
-		return true;
-	}
-	return skd_ir_visit(fn, skd_ir_block(fn, inst, 0), skd_opt_mark_stores, promote);
+	return !promote->ranges[skd_ir_block_of(inst, 0)].unrolled;
 }
 
 static void skd_opt_assign_slot(SKDOptPromote* promote, SKDUint32 slot, SKDIROperand value) {
@@ -154,6 +172,8 @@ static void skd_opt_promote_if(SKDOptPromote* promote, SKDIRBlock* block, SKDLen
 	const SKDBool yields[2] = { skd_ir_block_yields(fn, arms[0]), skd_ir_block_yields(fn, arms[1]) };
 	const SKDLength mark = skd_vec_length(promote->trail);
 	const SKDLength base = skd_vec_length(promote->merges);
+	const SKDUint32 if_enter = promote->ranges[skd_ir_block_of(branch, 0)].enter;
+	const SKDUint32 if_exit = promote->ranges[skd_ir_block_of(branch, 1)].exit;
 	for (SKDLength i = 0; i < 2; i++) {
 		skd_opt_promote_block(promote, arms[i]);
 		if (yields[i]) {
@@ -163,17 +183,23 @@ static void skd_opt_promote_if(SKDOptPromote* promote, SKDIRBlock* block, SKDLen
 	}
 	for (SKDLength n = skd_vec_length(promote->merges), i = base; i < n; i++) {
 		const SKDOptMerge merge = promote->merges[i];
+		const SKDUint32 slot = merge.slot;
+		const SKDUint32 first = promote->slot_first[slot];
+		const SKDUint32 last = promote->slot_last[slot];
 		SKDIROperand operands[2];
-		promote->merge_at[merge.slot] = merge.previous;
-		if (skd_ir_is_none(merge.entry)) {
+		promote->merge_at[slot] = merge.previous;
+		if (skd_ir_is_none(merge.entry)
+		 || (promote->carried_depth[slot] == 0
+		  && (last == 0 || (first > if_enter && last <= if_exit))))
+		{
 			continue;
 		}
 		operands[0] = yields[0] ? merge.arm[0] : SKD_IR_NONE;
 		operands[1] = yields[1] ? merge.arm[1] : SKD_IR_NONE;
-		const SKDType* const type = promote->types[merge.slot];
+		const SKDType* const type = promote->types[slot];
 		const SKDIRValue value =
 			skd_ir_edit_insert(editor, block, at + 1, SKD_IR_PHI, type, operands, 2);
-		skd_opt_assign_slot(promote, merge.slot, skd_ir_value(value));
+		skd_opt_assign_slot(promote, slot, skd_ir_value(value));
 	}
 	skd_vec_resize(promote->pass.ctx, promote->merges, base);
 }
@@ -188,16 +214,18 @@ static SKDBool skd_opt_is_stored(const SKDOptPromote* promote, SKDUint32 slot) {
 	return promote->slot_of[value.word] != slot;
 }
 
-static SKDBool skd_opt_collect_carries(void* udata, SKDIRInst* inst) {
-	SKDOptPromote* const promote = (SKDOptPromote*)udata;
-	const SKDIROpcode opcode = skd_ir_opcode(inst);
-	const SKDUint32 slot = opcode != SKD_IR_STORE ? 0 : promote->slot_of[skd_ir_index(inst, 0)];
-	if (slot != 0 && skd_opt_is_stored(promote, slot) && promote->seen[slot] != promote->stamp) {
-		const SKDOptCarry carry = { slot, SKD_NULLPTR, SKD_NULLPTR };
-		promote->seen[slot] = promote->stamp;
-		skd_vec_push(promote->pass.ctx, promote->carried, carry);
+static void skd_opt_collect_carries(SKDOptPromote* promote, SKDUint32 body) {
+	const SKDOptLoopStores range = promote->ranges[body];
+	for (SKDUint32 i = range.first; i < range.last; i++) {
+		const SKDUint32 slot = promote->slot_of[promote->stores[i]];
+		if (slot != 0 && promote->slot_last[slot] != 0 && skd_opt_is_stored(promote, slot)
+		 && promote->seen[slot] != promote->stamp)
+		{
+			const SKDOptCarry carry = { slot, SKD_NULLPTR, SKD_NULLPTR };
+			promote->seen[slot] = promote->stamp;
+			skd_vec_push(promote->pass.ctx, promote->carried, carry);
+		}
 	}
-	return true;
 }
 
 static void skd_opt_bind(SKDOptPromote* promote, const SKDOptPromoteLoop* frame, SKDBool exit) {
@@ -216,20 +244,21 @@ static void skd_opt_promote_loop(SKDOptPromote* promote, SKDIRBlock* block, SKDL
 	SKDIRBlock* const body = skd_ir_block(fn, skd_slice_addr(block->insts, at)->inst, 0);
 	SKDIREditor* const editor = &promote->pass.editor;
 	SKDContext* const ctx = editor->ctx;
-	SKDIROperand operands[SKD_IR_LIMIT + 1];
 	SKDOptPromoteLoop frame;
 	frame.start = skd_vec_length(promote->carried);
 	promote->stamp++;
-	skd_ir_visit(fn, body, skd_opt_collect_carries, promote);
+	skd_opt_collect_carries(promote, skd_ir_block_of(skd_slice_addr(block->insts, at)->inst, 0));
 	frame.n_carried = skd_vec_length(promote->carried) - frame.start;
 	const SKDLength mark = skd_vec_length(promote->trail);
 	const SKDLength edges = frame.n_carried != 0 ? SKD_MAX(body->continues, body->breaks) : 0;
+	SKDIROperand* const operands = skd_alloca_array(&promote->pass.stack, SKDIROperand, edges + 1);
 	for (SKDLength j = 1; j <= edges; j++) {
 		operands[j] = SKD_IR_NONE;
 	}
 	for (SKDLength n = frame.n_carried, i = 0; i < n; i++) {
 		SKDOptCarry* const carry = &promote->carried[frame.start + i];
 		const SKDType* const type = promote->types[carry->slot];
+		promote->carried_depth[carry->slot]++;
 		operands[0] = promote->current[carry->slot];
 		const SKDIRValue head =
 			skd_ir_edit_insert(editor, body, 0, SKD_IR_PHI, type, operands, body->continues + 1);
@@ -244,6 +273,9 @@ static void skd_opt_promote_loop(SKDOptPromote* promote, SKDIRBlock* block, SKDL
 	skd_vec_push(ctx, promote->loops, frame);
 	skd_opt_promote_block(promote, body);
 	(void)skd_vec_pop(promote->loops);
+	for (SKDLength n = frame.n_carried, i = 0; i < n; i++) {
+		promote->carried_depth[promote->carried[frame.start + i].slot]--;
+	}
 	skd_opt_undo(promote, mark);
 	skd_opt_bind(promote, &frame, true);
 	skd_vec_resize(ctx, promote->carried, frame.start);
@@ -306,19 +338,30 @@ static void skd_opt_promote_function(SKDIRPass* pass) {
 	const SKDAllocator* const allocator = &pass->scratch->allocator;
 	SKDLength n_slots = 0;
 	promote->slot_of = SKD_ALLOC_ARRAY(ctx, allocator, SKDUint32, pass->values + 1, true);
+	promote->first_load = SKD_ALLOC_ARRAY(ctx, allocator, SKDUint32, pass->values + 1, true);
+	promote->last_load = SKD_ALLOC_ARRAY(ctx, allocator, SKDUint32, pass->values + 1, true);
 	promote->types = SKD_ALLOC_ARRAY(ctx, allocator, const SKDType*, pass->values + 1, true);
 	for (SKDLength n = skd_slice_length(values), i = 1; i < n; i++) {
 		const SKDIRInst* const inst = skd_ir_value_def(fn, i);
 		promote->slot_of[i] = inst && skd_ir_opcode(inst) == SKD_IR_ALLOCA ? SKD_OPT_CANDIDATE : 0;
 	}
-	skd_ir_visit(fn, skd_ir_body(fn), skd_opt_mark_escapes, promote);
+	promote->ranges = SKD_ALLOC_ARRAY(ctx, allocator, SKDOptLoopStores,
+		skd_slice_length(fn->blocks), true);
+	promote->clock = 0;
+	skd_vec_clear(promote->stores);
+	skd_opt_find_stores(promote, skd_ir_body(fn), 0, false);
 	// Slots are numbered from one. Zero is for values left in memory.
+	promote->slot_first = SKD_ALLOC_ARRAY(ctx, allocator, SKDUint32, pass->values + 1, true);
+	promote->slot_last = SKD_ALLOC_ARRAY(ctx, allocator, SKDUint32, pass->values + 1, true);
 	for (SKDLength n = skd_slice_length(values), i = 1; i < n; i++) {
 		if (promote->slot_of[i] != SKD_OPT_CANDIDATE) {
 			continue;
 		}
-		promote->slot_of[i] = (SKDUint32)++n_slots;
-		promote->types[n_slots] = skd_type_nonref(skd_slice_addr(values, i)->type);
+		const SKDUint32 slot = (SKDUint32)++n_slots;
+		promote->slot_of[i] = slot;
+		promote->types[slot] = skd_type_nonref(skd_slice_addr(values, i)->type);
+		promote->slot_first[slot] = promote->first_load[i];
+		promote->slot_last[slot] = promote->last_load[i];
 	}
 	pass->drop_undefs = n_slots != 0;
 	pass->changed += n_slots;
@@ -326,9 +369,13 @@ static void skd_opt_promote_function(SKDIRPass* pass) {
 	if (n_slots == 0) {
 		return;
 	}
+	// Promoted allocas become undefs where they stand, so the allocas left in memory have to be
+	// put back at the top of the body when the edits end.
+	pass->editor.rewritten = true;
 	promote->current = SKD_ALLOC_ARRAY(ctx, allocator, SKDIROperand, n_slots + 1, true);
 	promote->seen = SKD_ALLOC_ARRAY(ctx, allocator, SKDUint32, n_slots + 1, true);
 	promote->merge_at = SKD_ALLOC_ARRAY(ctx, allocator, SKDLength, n_slots + 1, true);
+	promote->carried_depth = SKD_ALLOC_ARRAY(ctx, allocator, SKDUint32, n_slots + 1, true);
 	skd_opt_promote_block(promote, skd_ir_body(fn));
 	skd_vec_clear(promote->trail);
 }
@@ -340,10 +387,12 @@ static void skd_opt_promote_init(SKDOptPromote* promote, SKDIRModule* module, SK
 	promote->merges = skd_acquire_scratch_vec(ctx, SKDOptMerge, 16);
 	promote->carried = skd_acquire_scratch_vec(ctx, SKDOptCarry, 16);
 	promote->loops = skd_acquire_scratch_vec(ctx, SKDOptPromoteLoop, 8);
+	promote->stores = skd_acquire_scratch_vec(ctx, SKDIRValue, 16);
 }
 
 static void skd_opt_promote_fini(SKDOptPromote* promote) {
 	SKDContext* const ctx = promote->pass.ctx;
+	skd_release_scratch_vec(ctx, promote->stores);
 	skd_release_scratch_vec(ctx, promote->loops);
 	skd_release_scratch_vec(ctx, promote->carried);
 	skd_release_scratch_vec(ctx, promote->merges);

@@ -1,14 +1,12 @@
 #include "cmd.h"
-#include <bto_parse.h>
 
-#include <bto_sema.h>
 #include <skd_opt.h>
 #include <skd_link.h>
 #include <skd_gen.h>
-#include <skd_ir_image.h>
 #include <skd_ir_verify.h>
 
 typedef struct Oom Oom;
+typedef SKDStatus (*OomStage)(const Oom* oom, SKDContext* ctx, SKDIRModule* modules);
 
 struct Oom {
 	SKDAllocator heap;
@@ -21,6 +19,7 @@ struct Oom {
 	SKDLength    reports;
 	SKDLength    ooms;
 	SKDBool      sticky;
+	OomStage     stage;
 	SKDLength    message_length;
 	SKDUint8     message[256];
 	SKDString    sources[2];
@@ -72,20 +71,11 @@ static void oom_display(void* udata, const SKDDiagnostic* diag) {
 static SKDStatus oom_compile(SKDString path, SKDString source, SKDIRModules imports,
                              SKDIRModule* module, SKDContext* ctx)
 {
-	BTOAST ast;
-	BTOParser parser;
-	SKDOptStats stats;
-	bto_ast_init(&ast, ctx);
-	bto_parse_init(&parser, &ast);
-	SKDStatus status = bto_parse(&parser, path, source, ctx);
-	if (status == SKD_STATUS_OK) {
-		status = bto_sema(&ast, imports, module, SKD_NULLPTR, ctx);
-	}
-	bto_ast_fini(&ast);
+	SKDStatus status = suite_sema(path, source, imports, module, ctx);
 	if (status == SKD_STATUS_OK) {
 		status = skd_ir_verify(module, ctx);
 	}
-	return status == SKD_STATUS_OK ? skd_opt(module, SKD_OPT_ALL, &stats, ctx) : status;
+	return status == SKD_STATUS_OK ? skd_opt(SKD_NULLPTR, module, SKD_NULLPTR, ctx) : status;
 }
 
 static SKDStatus oom_targets(const SKDIRModule* module, const SKDString* targets, SKDLength count,
@@ -99,7 +89,8 @@ static SKDStatus oom_targets(const SKDIRModule* module, const SKDString* targets
 		skd_ir_module_init(&clone, ctx);
 		SKDStatus status = skd_ir_module_clone(&clone, module, ctx);
 		if (status == SKD_STATUS_OK) {
-			status = skd_gen(targets[i], &clone, &options, stream, ctx);
+			options.target = targets[i];
+			status = skd_gen(&options, &clone, stream, ctx);
 		}
 		skd_ir_module_fini(&clone);
 		if (status != SKD_STATUS_OK) {
@@ -109,31 +100,38 @@ static SKDStatus oom_targets(const SKDIRModule* module, const SKDString* targets
 	return SKD_STATUS_OK;
 }
 
-static SKDStatus oom_dag(SKDContext* ctx, SKDIRModule* module) {
-	SKDType types[41];
-	const SKDType* parts[40][2];
+static SKDStatus oom_dag(const Oom* oom, SKDContext* ctx, SKDIRModule* modules) {
+	SKDIRModule* const module = &modules[0];
+	const SKDType* types[41];
 	SKDString names[2] = { SKD_STRING_INIT("a"), SKD_STRING_INIT("b") };
 	SKDUint8 labels[SKD_COUNTOF(types)][2];
 	SKDIRGlobal global;
 	SKDIRGlobal* globals[1] = { &global };
 	SKDStream stream;
+	(void)oom;
 	skd_memory_fill(&global, 0, sizeof global);
-	types[0] = skd_type_scalar(SKD_SCALAR_KIND_FLOAT, 32);
+	types[0] = &SKD_TYPE_F32;
 	for (SKDLength i = 1; i < SKD_COUNTOF(types); i++) {
-		parts[i - 1][0] = parts[i - 1][1] = &types[i - 1];
-		types[i] = skd_type_compose(SKD_TYPE_KIND_STRUCT, parts[i - 1], 2);
+		const SKDType* parts[2] = { types[i - 1], types[i - 1] };
 		labels[i][0] = (SKDUint8)('A' + i / 26);
 		labels[i][1] = (SKDUint8)('a' + i % 26);
-		types[i].as.structure.name = skd_string_make(labels[i], 2);
-		types[i].as.structure.names = names;
+		const SKDStructSpec spec = {
+			skd_string_make(labels[i], 2), skd_agg(SKDTypes){ parts, 2 }, names, SKD_NULLPTR,
+			skd_agg(SKDArgs){ SKD_NULLPTR, 0 }, 0, 0, SKD_LAYOUT_NONE
+		};
+		if (!skd_type_make_struct(SKD_NULLPTR, ctx, &module->arena.allocator, &spec, &types[i])) {
+			return SKD_STATUS_OOM;
+		}
 	}
 	global.symbol.name = SKD_STRING("g");
-	global.symbol.type = &types[SKD_COUNTOF(types) - 1];
+	global.symbol.type = types[SKD_COUNTOF(types) - 1];
 	global.storage = SKD_IR_STORAGE_WORKGROUP;
 	global.symbol.file = SKD_IR_FILE_NONE;
 	module->globals = skd_agg(SKDIRGlobals){ globals, 1 };
-	skd_stream_init(&stream, SKD_NULLPTR, suite_discard);
-	const SKDStatus status = skd_gen(SKD_STRING("bto"), module, SKD_NULLPTR, &stream, ctx);
+	skd_stream_init(&stream, SKD_NULLPTR, host_discard);
+	SKDGenOptions bto = skd_gen_default_options();
+	bto.target = SKD_STRING("bto");
+	const SKDStatus status = skd_gen(&bto, module, &stream, ctx);
 	module->globals = skd_agg(SKDIRGlobals){ SKD_NULLPTR, 0 };
 	return status;
 }
@@ -145,7 +143,6 @@ static SKDStatus oom_run(const Oom* oom, SKDContext* ctx, SKDIRModule* modules) 
 	static const SKDString LLVM_TARGETS[] = { SKD_STRING_INIT("air"), SKD_STRING_INIT("dxil") };
 	const SKDIRModule* const given[2] = { &modules[1], &modules[0] };
 	SKDBufferStream buffer;
-	SKDString flat;
 	SKDStream discard;
 	const SKDIRModules none = { SKD_NULLPTR, 0 };
 	const SKDIRModules first = { given + 1, 1 };
@@ -154,28 +151,21 @@ static SKDStatus oom_run(const Oom* oom, SKDContext* ctx, SKDIRModule* modules) 
 		status = oom_compile(OOM_PATHS[1], oom->sources[1], first, &modules[1], ctx);
 	}
 	if (status == SKD_STATUS_OK) {
-		const SKDEvalOptions eval = skd_eval_default_options();
-		status = skd_link(&modules[2], given, 2, &eval, ctx);
+		SKDLinkOptions link = skd_link_default_options();
+		link.modules = skd_agg(SKDIRModules){ given, 2 };
+		status = skd_link(&link, &modules[2], ctx);
 	}
 	if (status == SKD_STATUS_OK) {
 		status = skd_ir_verify(&modules[2], ctx);
 	}
 	if (status == SKD_STATUS_OK) {
-		SKDStream* const stream = skd_acquire_scratch_stream(ctx, &buffer);
-		status = skd_ir_image_write(&modules[2], stream, ctx);
-		if (status == SKD_STATUS_OK) {
-			status = skd_buffer_stream_result(&buffer, &flat);
-		}
-		if (status == SKD_STATUS_OK) {
-			status = bytecode_read_memory(&modules[3], flat, ctx);
-		}
-		skd_release_scratch_stream(ctx, &buffer);
+		status = bytecode_copy(&modules[3], &modules[2], ctx);
 	}
 	if (status == SKD_STATUS_OK) {
 		status = skd_ir_verify(&modules[3], ctx);
 	}
 	if (status == SKD_STATUS_OK) {
-		skd_stream_init(&discard, SKD_NULLPTR, suite_discard);
+		skd_stream_init(&discard, SKD_NULLPTR, host_discard);
 		status = oom_targets(&modules[3], TARGETS, SKD_COUNTOF(TARGETS), 0, &discard, ctx);
 	}
 	if (status == SKD_STATUS_OK) {
@@ -185,6 +175,12 @@ static SKDStatus oom_run(const Oom* oom, SKDContext* ctx, SKDIRModule* modules) 
 		skd_release_scratch_stream(ctx, &buffer);
 	}
 	return status;
+}
+
+// Verify an empty module in a fresh context, where the verifier allocates the first scratch arenas.
+static SKDStatus oom_verify(const Oom* oom, SKDContext* ctx, SKDIRModule* modules) {
+	(void)oom;
+	return skd_ir_verify(&modules[0], ctx);
 }
 
 static SKDBool oom_attempt(Suite* suite, Oom* oom, SKDLength n, SKDLength* failures) {
@@ -201,9 +197,7 @@ static SKDBool oom_attempt(Suite* suite, Oom* oom, SKDLength n, SKDLength* failu
 	for (SKDLength i = 0; i < SKD_COUNTOF(modules); i++) {
 		skd_ir_module_init(&modules[i], &context);
 	}
-	const SKDStatus status = oom->sticky
-		? oom_dag(&context, &modules[0])
-		: oom_run(oom, &context, modules);
+	const SKDStatus status = oom->stage(oom, &context, modules);
 	const SKDBool failed = oom->ooms != 0;
 	for (SKDLength i = 0; i < SKD_COUNTOF(modules); i++) {
 		skd_ir_module_fini(&modules[i]);
@@ -226,10 +220,18 @@ static SKDBool oom_attempt(Suite* suite, Oom* oom, SKDLength n, SKDLength* failu
 	return hit;
 }
 
+static SKDLength oom_sweep(Suite* suite, Oom* oom, OomStage stage, SKDLength* failures) {
+	SKDLength runs = 1;
+	oom->stage = stage;
+	for (SKDLength n = 1; oom_attempt(suite, oom, n, failures); n++) {
+		runs++;
+	}
+	return runs;
+}
+
 static SKDBool oom_test(Suite* suite) {
 	Oom oom;
 	SKDLength failures = 0;
-	SKDLength runs = 2;
 	skd_memory_fill(&oom, 0, sizeof oom);
 	oom.heap = skd_agg(SKDAllocator){ oom_alloc, oom_realloc, oom_free, &oom };
 	oom.system.allocator = &oom.heap;
@@ -242,13 +244,10 @@ static SKDBool oom_test(Suite* suite) {
 			return suite_fail(suite, "{}: {}", OOM_PATHS[i], skd_status_string(status));
 		}
 	}
-	for (SKDLength n = 1; oom_attempt(suite, &oom, n, &failures); n++) {
-		runs++;
-	}
+	SKDLength runs = oom_sweep(suite, &oom, oom_run, &failures);
+	runs += oom_sweep(suite, &oom, oom_verify, &failures);
 	oom.sticky = true;
-	for (SKDLength n = 1; oom_attempt(suite, &oom, n, &failures); n++) {
-		runs++;
-	}
+	runs += oom_sweep(suite, &oom, oom_dag, &failures);
 	return failures == 0 || suite_fail(suite, "{} of {} runs failed", failures, runs);
 }
 

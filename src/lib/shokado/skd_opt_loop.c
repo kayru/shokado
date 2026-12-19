@@ -47,6 +47,23 @@ static SKDBool skd_opt_loop_is_invertible(SKDOptLoop* lp, const SKDIRInst* loop)
 	{
 		return false;
 	}
+	const SKDIRSite* const sites = skd_ir_pass_sites(&lp->pass);
+	SKDUint64 outside = 0;
+	for (SKDLength i = heads; i <= at; i++) {
+		const SKDIRInst* const inst = skd_slice_addr(body->insts, i)->inst;
+		const SKDIRValue result = skd_ir_result(inst);
+		for (SKDUint32 n = i < at ? skd_ir_pass_results(&lp->pass, inst) : 0, r = 0; r < n; r++) {
+			outside += sites[result + r].uses;
+		}
+		for skd_slice_enumerate(k, skd_ir_operands(inst)) {
+			const SKDIRValue value = skd_ir_is_literal_at(inst, k) ? 0 : skd_ir_index(inst, k);
+			const SKDIRSite* const site = &sites[value];
+			outside -= site->block == body && site->index >= heads && site->index < at;
+		}
+	}
+	if (outside != 0) {
+		return false;
+	}
 	lp->body = body;
 	lp->test = test;
 	lp->heads = heads;
@@ -64,7 +81,6 @@ static SKDIROperand skd_opt_loop_map(const SKDOptLoop* lp, SKDIROperand operand)
 
 static SKDIROperand skd_opt_loop_clone(SKDOptLoop* lp, SKDLength edge, SKDVec(SKDIRSlot)* out) {
 	SKDIRPass* const pass = &lp->pass;
-	SKDIROperand operands[SKD_IR_LIMIT];
 	for (SKDLength i = 0; i < lp->heads; i++) {
 		const SKDIRInst* const phi = lp->slots[i].inst;
 		lp->map[skd_ir_result(phi)] = skd_ir_operand(phi, edge);
@@ -75,11 +91,12 @@ static SKDIROperand skd_opt_loop_clone(SKDOptLoop* lp, SKDLength edge, SKDVec(SK
 		const SKDIRValue result = skd_ir_result(inst);
 		const SKDUint32 n_results = skd_ir_pass_results(pass, inst);
 		const SKDUint32 n_operands = (SKDUint32)skd_slice_length(skd_ir_operands(inst));
+		const SKDIROpcode opcode = skd_ir_opcode(inst);
+		SKDIROperand* const operands = skd_alloca_array(&pass->stack, SKDIROperand, n_operands);
 		for (SKDUint32 k = 0; k < n_operands; k++) {
 			operands[k] = skd_opt_loop_map(lp, skd_ir_operand(inst, k));
 		}
 		const SKDIRValue first = skd_ir_edit_reserve(&pass->editor, n_results);
-		const SKDIROpcode opcode = skd_ir_opcode(inst);
 		const SKDUint32 flags = skd_ir_flags(inst);
 		const SKDIRSlot clone =
 			skd_ir_pass_new_inst(pass, opcode, flags, first, operands, n_operands, slot.location);
@@ -155,7 +172,7 @@ static void skd_opt_loop_invert(SKDOptLoop* lp, SKDUint8 fast, SKDIRSlot loop,
 	const SKDIRInsts insts = body->insts;
 	const SKDUint32 n_breaks = body->breaks;
 	SKDIROperand arms[3] = { SKD_IR_NONE, skd_ir_literal(0), skd_ir_literal(0) };
-	SKDIROperand operands[SKD_IR_LIMIT];
+	SKDIROperand* const operands = skd_alloca_array(&pass->stack, SKDIROperand, SKD_IR_LIMIT);
 	lp->slots = skd_slice_data(insts);
 	skd_vec_clear(lp->exits);
 	arms[0] = skd_opt_loop_clone(lp, 0, out);

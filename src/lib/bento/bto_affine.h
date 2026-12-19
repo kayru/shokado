@@ -3,11 +3,13 @@
 
 #include "skd_common.h"
 #include "skd_const.h"
+#include "bto_parse.h"
 
 SKD_EXTERN_C_BEGIN
 
 typedef struct BTOAffineSpan    BTOAffineSpan;
 typedef struct BTOAffineSet     BTOAffineSet;
+typedef struct BTOAffineSlotRow BTOAffineSlotRow;
 typedef struct BTOAffineTerm    BTOAffineTerm;
 typedef struct BTOAffine        BTOAffine;
 typedef struct BTOAffineUnknown BTOAffineUnknown;
@@ -43,6 +45,16 @@ struct BTOAffineSet {
 	SKDBool                                 inexact;
 	SKDArray(BTOAffineSpan, SKD_TYPE_SPANS) spans;
 };
+
+struct BTOAffineSlotRow {
+	SKDUint32    kinds;
+	SKDUint32    brackets;
+	SKDLength    arg;
+	BTOAffineSet counts;
+	SKDString    message;
+};
+
+extern const BTOAffineSlotRow BTO_AFFINE_SLOTS[];
 
 struct BTOAffineTerm {
 	SKDUint32 unknown;
@@ -90,7 +102,7 @@ BTOAffineSet bto_affine_union(const BTOAffineSet* a, const BTOAffineSet* b);
 SKDBool bto_affine_within(const BTOAffineSet* inner, const BTOAffineSet* outer);
 void bto_affine_print(SKDStream* stream, const BTOAffineSet* set, SKDSint64 top);
 BTOAffineSet bto_affine_relation(SKDOperator op, SKDBool negate);
-BTOAffineSet bto_affine_counts(BTOAffineSlot slot);
+BTOAffineSlot bto_affine_bracket_slot(BTOBracket bracket);
 BTOAffineSet bto_affine_values(const SKDType* param);
 BTOAffineSet bto_affine_range(SKDContext* ctx, const SKDType* owner, SKDUint32 index);
 void bto_affine_ranges_of(SKDContext* ctx, const SKDType* owner, BTOAffineSet* sets);
@@ -105,6 +117,12 @@ BTOAffine bto_affine_sub(const BTOAffineSpace* space, const BTOAffine* a, const 
 BTOAffineSpan bto_affine_hull(const BTOAffineSpace* space, const BTOAffine* form);
 BTOAffine bto_affine_fit(const BTOAffine* form, const SKDType* type);
 BTOAffine bto_affine_normalize(const BTOAffineSpace* space, const BTOAffine* form);
+// Make the form of 'a op b'. Sums and scales by a constant are exact and other arithmetic is
+// widened to an interval. A comparison or logical operator is 0 or 1 when decided and the interval
+// [0, 1] otherwise.
+BTOAffine bto_affine_apply(const BTOAffineSpace* space, SKDOperator op, const BTOAffine* a,
+                           const BTOAffine* b);
+BTOAffine bto_affine_type_interval(const SKDType* type);
 
 void bto_affine_space_init(BTOAffineSpace* space, SKDContext* ctx);
 void bto_affine_space_fini(BTOAffineSpace* space);

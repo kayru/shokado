@@ -27,7 +27,7 @@ static void skd_lower_atomic_visit(SKDIRPass* pass, SKDIRBlock* block, SKDLength
 		skd_ir_operand(inst, 0), skd_ir_operand(inst, 1), skd_ir_literal(wider),
 		skd_ir_operand(inst, n_operands - 1)
 	};
-	if (load && skd_type_scalar_of(type).kind == SKD_SCALAR_KIND_FLOAT) {
+	if (load && skd_type_is_float(type)) {
 		operands[1] = skd_ir_literal_of(type, skd_f32_bits(-0.0f));
 		skd_lower_rebuild(pass, slot, SKD_IR_ATOMICFADD, operands, 4);
 	} else if (load) {
@@ -48,7 +48,10 @@ SKD_LOWER_EACH(atomic)
 
 void skd_lower_atomic(SKDIRModule* module, SKDLowerFlags flags, SKDContext* ctx) {
 	SKDLower atomic;
+	SKDUint64 wants[SKD_IR_OPCODE_WORDS] = { 0 };
 	skd_memory_fill(&atomic, 0, sizeof atomic);
 	atomic.flags = flags;
-	skd_lower_run(&atomic.pass, module, ctx, skd_lower_atomic_function);
+	skd_ir_opcodes_add(wants, SKD_IR_ATOMICLOAD, SKD_IR_ATOMICSTORE);
+	skd_ir_opcodes_add(wants, SKD_IR_ATOMICISUB, SKD_IR_ATOMICISUB);
+	skd_ir_pass_apply(&atomic.pass, module, ctx, skd_lower_atomic_function, wants, true);
 }

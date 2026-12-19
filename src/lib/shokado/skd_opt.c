@@ -45,7 +45,8 @@ static void skd_opt_run_mem(const SKDOptCall* call, SKDOptFlags flags) {
 // such as the same division by a constant in a quotient and a remainder. That simplification also
 // folds the zeros and chains of casts demanded bits leaves. Narrowing comes after DCE because it
 // counts every read of a load.
-static void skd_opt_execute(void* udata) {
+static void skd_opt_execute(SKDStack* stack, void* udata) {
+	(void)stack;
 	const SKDOptCall* const call = (const SKDOptCall*)udata;
 	const SKDOptFlags flags = call->flags;
 	SKDOptStats* const stats = call->stats;
@@ -57,8 +58,8 @@ static void skd_opt_execute(void* udata) {
 	skd_opt_maybe(call, SKD_OPT_BIT_SROA, skd_opt_sroa, &stats->sroa);
 	skd_opt_maybe(call, SKD_OPT_BIT_INVERT, skd_opt_invert, &stats->invert);
 	skd_opt_maybe(call, SKD_OPT_BIT_FOLD, skd_opt_fold, &stats->fold);
-	skd_opt_maybe(call, SKD_OPT_BIT_ALGEBRA, skd_opt_algebra, &stats->algebra);
 	skd_opt_maybe(call, SKD_OPT_BIT_IFCONV, skd_opt_ifconv, &stats->ifconv);
+	skd_opt_maybe(call, SKD_OPT_BIT_ALGEBRA, skd_opt_algebra, &stats->algebra);
 	skd_opt_maybe(call, SKD_OPT_BIT_CSE, skd_opt_cse, &stats->cse);
 	skd_opt_run_mem(call, flags & (SKD_OPT_RLE | SKD_OPT_DSE));
 	skd_opt_maybe(call, SKD_OPT_BIT_BITS, skd_opt_bits, &stats->bits);
@@ -69,7 +70,14 @@ static void skd_opt_execute(void* udata) {
 	skd_opt_run_mem(call, flags & SKD_OPT_NARROW);
 }
 
-SKDStatus skd_opt(SKDIRModule* module, SKDOptFlags flags, SKDOptStats* stats, SKDContext* ctx) {
+SKDOptOptions skd_opt_default_options(void) {
+	return skd_agg(SKDOptOptions){ SKD_OPT_ALL };
+}
+
+SKDStatus skd_opt(const SKDOptOptions* options, SKDIRModule* module, SKDOptStats* stats,
+                  SKDContext* ctx)
+{
+	const SKDOptFlags flags = options ? options->flags : SKD_OPT_ALL;
 	SKDOptStats none;
 	SKDOptCall call = { module, flags, stats ? stats : &none, ctx };
 	skd_memory_fill(call.stats, 0, sizeof *call.stats);

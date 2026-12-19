@@ -1,22 +1,20 @@
 #ifndef SKD_IR_PASS_H
 #define SKD_IR_PASS_H
 
+#include "skd_context.h"
 #include "skd_ir.h"
 
 SKD_EXTERN_C_BEGIN
 
 typedef struct SKDIRPass SKDIRPass;
+typedef struct SKDIRSite SKDIRSite;
 
-enum SKDIRPassEffect {
-	SKD_IR_PASS_EFFECT_CONVERGENT = SKD_IR_EFFECT_CONVERGENT,
-	SKD_IR_PASS_EFFECT_IMPURE     = SKD_IR_EFFECT_IMPURE,
-	SKD_IR_PASS_EFFECT_READS      = 1u << 2,
-	SKD_IR_PASS_EFFECT_DEMOTES    = 1u << 3,
-	SKD_IR_PASS_EFFECT_WRITES     = 1u << 4,
-	SKD_IR_PASS_EFFECT_KILLS      = 1u << 5,
-	SKD_IR_PASS_EFFECT_HELPER     = 1u << 6
+// Arguments are defined at slot 0 of the body.
+struct SKDIRSite {
+	SKDIRBlock* block;
+	SKDLength   index;
+	SKDUint32   uses;
 };
-typedef enum SKDIRPassEffect SKDIRPassEffect;
 
 typedef void (*SKDIRPassWalk)(SKDIRPass* pass);
 typedef void (*SKDIRPassVisit)(SKDIRPass* pass, SKDIRBlock* block);
@@ -30,6 +28,7 @@ struct SKDIRPass {
 	SKDIRModule*         module;
 	SKDContext*          ctx;         // The context for this pass
 	SKDIRFunction*       function;
+	SKDLength            function_id;
 	SKDArena*            scratch;     // the function being walked, in a scratch arena of the context
 	SKDVec(SKDIROperand) replace;     // one per value of the function, a scratch vec of the context
 	SKDLength            values;      // value count of the function when the walk began
@@ -39,9 +38,11 @@ struct SKDIRPass {
 	SKDIREditor          editor;
 	SKDIRInst*           loop;        // innermost loop around the walk
 	SKDIRInsts           exits;       // PHIs after that loop
-	SKDArena*            arena;
-	const SKDUint8*      effects;
+	SKDStack             stack;       // of the pass, released when it ends
+	const SKDUint16*     effects;
 	const SKDUint32*     order;
+	const SKDUint64*     wants;       // opcodes the walk rewrites, or null for all of them
+	SKDIRSite*           sites;
 };
 
 void skd_ir_pass_init(SKDIRPass* pass, SKDIRModule* module, SKDContext* ctx);
@@ -67,9 +68,11 @@ void skd_ir_pass_cut(SKDIRPass* pass, const SKDIRBlock* block, SKDLength at);
 void skd_ir_pass_store(SKDIRPass* pass, SKDIRBlock* block, SKDVec(SKDIRSlot) out, SKDBool changed);
 void skd_ir_pass_prune_incoming(const SKDIRPass* pass, const SKDIRInst* branch, SKDIRSlot* phis,
                                 SKDLength count);
-void skd_ir_pass_effects(SKDIRPass* pass);
-SKDUint8 skd_ir_pass_effect_of(const SKDUint8* effects, const SKDIRInst* inst);
+SKDUint16 skd_ir_pass_effects(SKDIRPass* pass);
+SKDIRSite* skd_ir_pass_sites(SKDIRPass* pass);
+SKDUint16 skd_ir_pass_effect_of(const SKDUint16* effects, const SKDIRInst* inst);
 SKDBool skd_ir_pass_generic(const SKDIRPass* pass, const SKDIRInst* inst);
+SKDIRValue skd_ir_pass_add_params(SKDIRPass* pass, const SKDType* const* types, SKDLength count);
 
 SKD_INLINE SKDUint32 skd_ir_pass_results(const SKDIRPass* pass, const SKDIRInst* inst) {
 	return skd_ir_result_count(pass->module, pass->function, inst);
@@ -77,6 +80,17 @@ SKD_INLINE SKDUint32 skd_ir_pass_results(const SKDIRPass* pass, const SKDIRInst*
 
 SKD_INLINE SKDBool skd_ir_pass_lone(const SKDIRBlock* block, SKDIROpcode opcode) {
 	return skd_ir_opcode(skd_slice_data(block->insts)->inst) == opcode;
+}
+
+SKD_INLINE SKDLength skd_ir_pass_apply(SKDIRPass* pass, SKDIRModule* module, SKDContext* ctx,
+                                       SKDIRPassWalk walk, const SKDUint64* wants, SKDBool concrete)
+{
+	skd_ir_pass_init(pass, module, ctx);
+	pass->concrete = concrete;
+	pass->wants = wants;
+	skd_ir_pass_run(pass, walk);
+	skd_ir_pass_fini(pass);
+	return pass->changed;
 }
 
 SKD_EXTERN_C_END

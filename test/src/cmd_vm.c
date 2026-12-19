@@ -4,7 +4,6 @@
 #include <skd_math.h>
 #include <skd_vm_loader.h>
 #include <skd_gen.h>
-#include <skd_opt.h>
 
 #define VM_MEMORY (1 << 18)
 #define VM_STEPS  100000
@@ -77,6 +76,8 @@ static const VMCase VM_CASES[] = {
 	{ SKD_STRING_INIT("quantized"), { 0.1 }, { 0.0999755859375 } },
 	{ SKD_STRING_INIT("chopped"), { -7.9 }, { -7 } },
 	{ SKD_STRING_INIT("spaced"), { 16777217.0 }, { 16777216.0 } },
+	{ SKD_STRING_INIT("nested"), { 7 }, { 7, 3 } },
+	{ SKD_STRING_INIT("nested"), { -5 }, { -5, -5 } },
 	{ SKD_STRING_INIT("add"), { 2, 3, 0 }, { 0, 0, 0 }, SKD_STRING_INIT("out of memory"), false, 48 },
 	{ SKD_STRING_INIT("huge"), { 3 }, { 0 }, SKD_STRING_INIT("stack overflow") },
 	{ SKD_STRING_INIT("atomics"), { 3 }, { 3, 8, 100, 100 } },
@@ -89,16 +90,10 @@ static const VMCase VM_CASES[] = {
 	{ SKD_STRING_INIT("masks"), { 5 }, { 4294967295.0, 4294967290.0, 0, 1 } }
 };
 
-static SKDDiagnostic vm_locate(const void* udata, SKDLocation at) {
-	(void)udata;
-	(void)at;
-	return skd_diagnostic_bare(SKD_STATUS_INVALID);
-}
-
 static void vm_kinds(const SKDType* type, SKDScalarKind* kinds, SKDLength* count) {
 	if (type->kind == SKD_TYPE_KIND_STRUCT || type->kind == SKD_TYPE_KIND_TUPLE) {
-		for skd_slice_each(const SKDType* const, part, type->parts) {
-			vm_kinds(*part, kinds, count);
+		for (SKDLength n = skd_type_length(type), i = 0; i < n; i++) {
+			vm_kinds(skd_type_member(type, i), kinds, count);
 		}
 		return;
 	}
@@ -114,45 +109,33 @@ static SKDUint64 vm_value(SKDScalarKind kind, SKDFloat64 x) {
 	return kind == SKD_SCALAR_KIND_SINT ? (SKDUint64)(SKDSint64)x : (SKDUint64)x;
 }
 
-static const SKDIRFunction* vm_find(const SKDIRModule* module, SKDString name, SKDUint32* id) {
-	for skd_slice_enumerate(i, module->functions) {
-		const SKDIRFunction* const fn = skd_slice_load(module->functions, i);
-		if (skd_string_equal(fn->symbol.name, name)) {
-			*id = (SKDUint32)i;
-			return fn;
-		}
-	}
-	return SKD_NULLPTR;
-}
-
 static SKDStatus vm_run(Suite* suite, const SKDIRModule* module, SKDVMLoader* loader,
                         SKDUint32 function, const SKDConst* args, SKDConst* result)
 {
+	SKDContext* const ctx = &suite->host.context;
 	const SKDType* const type = skd_slice_load(module->functions, function)->symbol.type;
-	SKDGenOptions options = skd_gen_default_options();
-	SKDString bytes = skd_string_make(SKD_NULLPTR, 0);
-	SKDWords entries = { SKD_NULLPTR, 0 };
-	SKDBufferStream image;
-	options.opt = SKD_OPT_MEM2REG;
-	options.origin = skd_vm_loader_origin(loader);
-	skd_buffer_stream_init(&image, SKD_NULLPTR, &suite->host.heap);
-	SKDStatus status = suite_gen(suite, module, SKD_STRING("VM"), &options, &image.stream);
-	if (status != SKD_STATUS_OK) {
-		goto cleanup;
+	const SKDWords none = { SKD_NULLPTR, 0 };
+	SKDWords entries = none;
+	SKDIRModule clone;
+	skd_ir_module_init(&clone, ctx);
+	SKDStatus status = skd_ir_module_clone(&clone, module, ctx);
+	if (status == SKD_STATUS_OK) {
+		status = skd_vm_loader_compile(loader, &clone, none, &entries, SKD_LOCATION_NONE);
 	}
-	status = skd_buffer_stream_result(&image, &bytes);
-	if (status != SKD_STATUS_OK) {
-		goto cleanup;
-	}
-	status = skd_vm_loader_load(loader, bytes, &entries, SKD_LOCATION_NONE);
 	if (status == SKD_STATUS_OK) {
 		const SKDUint32 entry = skd_slice_load(entries, function);
 		status = skd_vm_loader_call(loader, entry, type, args, result, VM_STEPS, SKD_LOCATION_NONE);
 	}
-cleanup:
-	skd_buffer_stream_fini(&image);
+	skd_ir_module_fini(&clone);
 	return status;
 }
+
+// Lowered for DXIL, a vector leading_zeros selects between the scalar literal 32 and a vector. Each
+// lane takes its own lane of the vector.
+static const VMCase VM_LOWERED_CASES[] = {
+	{ SKD_STRING_INIT("zeros"), { 1073741824.0, 65536.0 }, { 1, 15 } },
+	{ SKD_STRING_INIT("zeros"), { 0, 1 }, { 32, 31 } },
+};
 
 static SKDBool vm_case(Suite* suite, const SKDIRModule* module, const VMCase* test, SKDBool checked)
 {
@@ -164,7 +147,7 @@ static SKDBool vm_case(Suite* suite, const SKDIRModule* module, const VMCase* te
 	SKDLength count = 0;
 	SKDLength at = 0;
 	SKDUint32 id = 0;
-	const SKDIRFunction* const fn = vm_find(module, test->name, &id);
+	const SKDIRFunction* const fn = suite_function(module->functions, test->name, &id);
 	if (!fn) {
 		return suite_fail(suite, "there is no function '{}' to run", test->name);
 	}
@@ -181,14 +164,16 @@ static SKDBool vm_case(Suite* suite, const SKDIRModule* module, const VMCase* te
 	vm_kinds(type, kinds, &at);
 	SKDConst result = { type, { outs, at } };
 	SKDVMLoader loader;
-	suite_clear_diagnostics(suite);
-	const SKDLength memory = test->memory != 0 ? test->memory : VM_MEMORY;
-	skd_vm_loader_init(&loader, memory, checked, vm_locate, SKD_NULLPTR, ctx);
+	const SKDLength mark = skd_vec_length(suite->diagnostics);
+	SKDVMOptions vm = skd_vm_default_options();
+	vm.memory = test->memory != 0 ? test->memory : VM_MEMORY;
+	vm.checked = checked;
+	skd_vm_loader_init(&vm, &loader, ctx);
 	const SKDStatus status = vm_run(suite, module, &loader, id, args, &result);
 	skd_vm_loader_fini(&loader);
 	if (skd_string_length(test->error) != 0) {
 		const SKDBool heard = status != SKD_STATUS_OK && suite_reported(suite, test->error);
-		suite_clear_diagnostics(suite);
+		skd_vec_resize(SKD_NULLPTR, suite->diagnostics, mark);
 		return heard || suite_fail(suite, "'{}' did not fail with '{}'", test->name, test->error);
 	} else if (status != SKD_STATUS_OK) {
 		return suite_fail(suite, "'{}' failed with {}", test->name, skd_status_string(status));
@@ -215,6 +200,20 @@ static SKDBool vm_test(Suite* suite) {
 		ok = ((test->checked_only && !checked) || vm_case(suite, module, test, checked)
 		  || suite_fail(suite, "case {} went wrong with checking {}", i / 2, checked)) && ok;
 	}
+	SKDIRModule lowered;
+	SKDGenOptions options = skd_gen_default_options();
+	options.target = SKD_STRING("dxil");
+	skd_ir_module_init(&lowered, ctx);
+	const SKDBool made = built && skd_ir_module_clone(&lowered, module, ctx) == SKD_STATUS_OK
+		&& skd_gen_lower(&options, &lowered, ctx) == SKD_STATUS_OK;
+	ok = (!built || made || suite_fail(suite, "cases/vm.bento could not be lowered for DXIL")) && ok;
+	for (SKDLength n = 2 * SKD_COUNTOF(VM_LOWERED_CASES), i = 0; made && i < n; i++) {
+		const VMCase* const test = &VM_LOWERED_CASES[i / 2];
+		const SKDBool checked = (i & 1) != 0;
+		ok = (vm_case(suite, &lowered, test, checked)
+		  || suite_fail(suite, "lowered case {} went wrong with checking {}", i / 2, checked)) && ok;
+	}
+	skd_ir_module_fini(&lowered);
 	suite_modules_fini(&modules);
 	return ok;
 }

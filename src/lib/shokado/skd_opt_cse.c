@@ -10,6 +10,7 @@ typedef struct SKDOptCommon SKDOptCommon;
 struct SKDOptCommon {
 	SKDIRPass          pass;
 	SKDVec(SKDIRInst*) entries; // backed by a scratch arena of the context
+	SKDVec(SKDUint32)  live;    // backed by a scratch arena of the context
 	SKDTable           table;   // backed by a scratch arena of the context
 	SKDLength          floor;
 	SKDLength          replaced;
@@ -47,12 +48,12 @@ static SKDBool skd_opt_same(const void* udata, SKDUint32 index, const void* key)
 	const SKDOptCommon* const common = (const SKDOptCommon*)udata;
 	const SKDIRInst* const right = (const SKDIRInst*)key;
 	// Merge convergent ops only within one block. Entries below the floor are from enclosing blocks.
-	const SKDUint8 effect = skd_ir_pass_effect_of(common->pass.effects, right);
+	const SKDUint16 effect = skd_ir_pass_effect_of(common->pass.effects, right);
 	const SKDBool convergent = (effect & SKD_IR_PASS_EFFECT_CONVERGENT) != 0;
-	if (index >= skd_vec_length(common->entries) || (index < common->floor && convergent)) {
+	const SKDIRInst* const left = common->entries[index];
+	if (!left || (index < common->floor && convergent)) {
 		return false;
 	}
-	const SKDIRInst* const left = common->entries[index];
 	const SKDLength at = skd_opt_result_at(left);
 	const SKDLength size = skd_ir_inst_size(left);
 	const SKDLength rest = (size - at - 1) * sizeof(SKDUint32);
@@ -73,7 +74,7 @@ static SKDBool skd_opt_same(const void* udata, SKDUint32 index, const void* key)
 
 static SKDBool skd_opt_stale(const void* udata, SKDUint32 index, const void* key) {
 	(void)key;
-	return index >= skd_vec_length(((const SKDOptCommon*)udata)->entries);
+	return !((const SKDOptCommon*)udata)->entries[index];
 }
 
 static void skd_opt_number(SKDOptCommon* common, SKDIRInst* inst) {
@@ -83,12 +84,13 @@ static void skd_opt_number(SKDOptCommon* common, SKDIRInst* inst) {
 	SKDUint32 found = 0;
 	// Sort the operands of commutative ops, as in b + a -> a + b when b is numbered after a, with
 	// literals after values.
-	if (skd_ir_opcode_commutes(skd_ir_opcode(inst))) {
-		const SKDIROperand a = skd_ir_operand(inst, 0);
-		const SKDIROperand b = skd_ir_operand(inst, 1);
+	if (SKD_IR_OPCODES[skd_ir_opcode(inst)].commutes) {
+		const SKDLength first = skd_ir_names_type(skd_ir_opcode(inst));
+		const SKDIROperand a = skd_ir_operand(inst, first);
+		const SKDIROperand b = skd_ir_operand(inst, first + 1);
 		if (a.literal > b.literal || (a.literal == b.literal && a.word > b.word)) {
-			skd_ir_store_operand(inst, 0, b);
-			skd_ir_store_operand(inst, 1, a);
+			skd_ir_store_operand(inst, first, b);
+			skd_ir_store_operand(inst, first + 1, a);
 			common->pass.changed++;
 		}
 	}
@@ -116,13 +118,14 @@ static void skd_opt_number(SKDOptCommon* common, SKDIRInst* inst) {
 		skd_table_insert(common->pass.ctx, table, key, index);
 	}
 	skd_vec_push(common->pass.ctx, common->entries, inst);
+	skd_vec_push(common->pass.ctx, common->live, index);
 }
 
 static void skd_opt_common_block(SKDOptCommon* common, SKDIRBlock* block) {
 	const SKDIRFunction* const fn = common->pass.function;
-	const SKDLength mark = skd_vec_length(common->entries);
+	const SKDLength mark = skd_vec_length(common->live);
 	const SKDLength floor = common->floor;
-	common->floor = mark;
+	common->floor = skd_vec_length(common->entries);
 	for (; block; block = skd_ir_next(fn, block)) {
 		for skd_slice_each(SKDIRSlot, elem, block->insts) {
 			skd_ir_pass_rewrite(&common->pass, elem);
@@ -136,12 +139,16 @@ static void skd_opt_common_block(SKDOptCommon* common, SKDIRBlock* block) {
 		}
 	}
 	common->floor = floor;
-	skd_vec_resize(common->pass.ctx, common->entries, mark);
+	for (SKDLength n = skd_vec_length(common->live), i = mark; i < n; i++) {
+		common->entries[common->live[i]] = SKD_NULLPTR;
+	}
+	skd_vec_resize(common->pass.ctx, common->live, mark);
 }
 
 static void skd_opt_common_function(SKDIRPass* pass) {
 	SKDOptCommon* const common = (SKDOptCommon*)pass;
 	skd_table_clear(&common->table);
+	skd_vec_resize(common->pass.ctx, common->entries, 0);
 	skd_opt_common_block(common, skd_ir_body(pass->function));
 }
 
@@ -151,9 +158,11 @@ void skd_opt_cse(SKDIRModule* module, SKDLength* replaced, SKDContext* ctx) {
 	skd_ir_pass_init(&common.pass, module, ctx);
 	common.table = skd_acquire_scratch_table(common.pass.ctx);
 	common.entries = skd_acquire_scratch_vec(common.pass.ctx, SKDIRInst*, 64);
+	common.live = skd_acquire_scratch_vec(common.pass.ctx, SKDUint32, 64);
 	skd_ir_pass_effects(&common.pass);
 	skd_ir_pass_run(&common.pass, skd_opt_common_function);
 	*replaced += common.replaced;
+	skd_release_scratch_vec(ctx, common.live);
 	skd_release_scratch_vec(ctx, common.entries);
 	skd_release_scratch_table(ctx, &common.table);
 	skd_ir_pass_fini(&common.pass);

@@ -123,10 +123,7 @@ static void skd_lower_split_data(const SKDType* type, const SKDUint64** data, SK
 static const SKDType* skd_lower_split_array(SKDIRPass* pass, const SKDType* elem, SKDUint64 length)
 {
 	const SKDType* array_type = SKD_NULLPTR;
-	SKDArg extent = skd_arg_value(&SKD_TYPE_U32, &length, 1);
-	SKDType array = skd_type_compose(SKD_TYPE_KIND_ARRAY, &elem, 1);
-	array.args = skd_agg(SKDArgs){ &extent, 1 };
-	skd_type_intern(&pass->module->types, pass->ctx, array, &array_type);
+	skd_type_intern_array(&pass->module->types, pass->ctx, elem, length, &array_type);
 	return array_type;
 }
 
@@ -161,9 +158,7 @@ static SKDIROperand skd_lower_split_index(SKDLowerSplit* split, const SKDIRInst*
 		return skd_ir_literal((SKDUint32)SKD_MIN(at.word, last));
 	}
 	const SKDType* const type = skd_ir_edit_type(&split->lower.pass.editor, at.word);
-	const SKDBool word = type->kind == SKD_TYPE_KIND_SCALAR
-	                  && skd_type_scalar_equal(type->as.scalar, SKD_TYPE_U32.as.scalar);
-	return word ? at : skd_lower_cast(&split->lower, SKD_IR_CONVERT, &SKD_TYPE_U32, at, type);
+	return type == &SKD_TYPE_U32 ? at : skd_lower_cast(&split->lower, SKD_IR_CONVERT, &SKD_TYPE_U32, at, type);
 }
 
 static SKDIROperand skd_lower_split_leaf(SKDLowerSplit* split, const SKDLowerSplitRef* ref) {
@@ -304,7 +299,7 @@ static SKDBool skd_lower_split_candidate(const SKDIRModule* module, const SKDIRF
 		}
 	}
 	const SKDType* const pointer = skd_ir_value_type(fn, skd_ir_result(inst));
-	const SKDBool lanes = skd_lower_split_lanes(skd_type_space_of(pointer)->as.space);
+	const SKDBool lanes = skd_lower_split_lanes(skd_type_ref_space(pointer));
 	return skd_lower_split_needed(skd_type_nonref(pointer), lanes);
 }
 
@@ -325,7 +320,7 @@ static SKDBool skd_lower_split_scan_inst(void* udata, SKDIRInst* inst) {
 			continue;
 		} else if (i == 0 && opcode == SKD_IR_ACCESS) {
 			const SKDType* const pointer = skd_ir_value_type(scan->function, skd_ir_result(inst));
-			const SKDBool lanes = skd_lower_split_lanes(skd_type_space_of(pointer)->as.space);
+			const SKDBool lanes = skd_lower_split_lanes(skd_type_ref_space(pointer));
 			scan->roots[skd_ir_result(inst)] = skd_lower_split_is_leaf(skd_type_nonref(pointer), lanes)
 				? 0
 				: root;
@@ -359,7 +354,7 @@ static void skd_lower_split_object(SKDLowerSplit* split, const SKDIRInst* inst) 
 	SKDContext* const ctx = pass->ctx;
 	const SKDType* const pointer = skd_ir_value_type(pass->function, skd_ir_result(inst));
 	const SKDType* const type = skd_type_nonref(pointer);
-	const SKDSpace space = skd_type_space_of(pointer)->as.space;
+	const SKDSpace space = skd_type_ref_space(pointer);
 	const SKDBool lanes = skd_lower_split_lanes(space);
 	const SKDLowerSplitObject object = { skd_vec_length(split->roots), space, lanes };
 	const SKDBool global = skd_ir_opcode(inst) == SKD_IR_GLOBAL;
@@ -483,7 +478,7 @@ void skd_lower_split(SKDIRModule* module, SKDLowerFlags flags, SKDContext* ctx) 
 	split.objects = skd_acquire_scratch_vec(ctx, SKDLowerSplitObject, 4);
 	split.roots = skd_acquire_scratch_vec(ctx, SKDIROperand, 16);
 	split.globals = skd_acquire_scratch_vec(ctx, SKDIRGlobal, 4);
-	skd_lower_run(&split.lower.pass, module, ctx, skd_lower_split_function);
+	skd_ir_pass_apply(&split.lower.pass, module, ctx, skd_lower_split_function, SKD_NULLPTR, true);
 	skd_ir_add_globals(module, ctx, split.globals, skd_vec_length(split.globals));
 	skd_release_scratch_vec(ctx, split.globals);
 	skd_release_scratch_vec(ctx, split.roots);

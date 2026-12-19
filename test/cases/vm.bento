@@ -302,3 +302,11 @@ fn masks(x: u32) -> (u32, u32, u32, u32) {
 	let every = std::simdgroup_and(x > 2, .Exclusive);
 	return both.x, both.y - x, seen ? 1 : 0, every ? std::simdgroup_max(x, .Exclusive) + 1 : 9;
 }
+
+fn zeros(x: u32x2) -> u32x2 {
+	return std::leading_zeros(x);
+}
+
+fn nested(p: i32) -> i32x2 {
+	return (p < 0) ? ((p > 3) ? i32x2 { p, p } : i32x2 { p, p }) : i32x2 { p, 3 };
+}

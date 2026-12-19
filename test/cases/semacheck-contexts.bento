@@ -93,7 +93,7 @@ fn lit(fs: Surface) -> Shaded with (t: std::Dispatch) { // error: '.Fragment' en
 [[stage(.Fragment)]]
 fn lanes(fs: Surface) -> Shaded with (simd: std::SimdGroup) {
 	let lane = simd.lane as f32;
-	let id = simd.count; // error: 'std::SimdGroup.count' cannot be read in a '.Fragment' entry point // note: 'std::SimdGroup.count' is only available in compute shaders
+	let id = simd.count; // error: 'std::SimdGroup.count' cannot be read in a '.Fragment' entry point // note: 'std::SimdGroup.count' is only allowed in compute shaders
 	let other = ids(); // error: 'ids' cannot be called from a '.Fragment' entry point // note: 'ids' is only allowed in compute shaders
 	let g = global(); // error: 'global' needs the context 'std::Dispatch' // note: '.Fragment' entry points do not have it
 	return { f32x4 { fs.uv, lane, 1.0 } };
